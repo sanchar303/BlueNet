@@ -239,7 +239,7 @@ public class MainActivity extends Activity {
 
         AdvertiseSettings as = new AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setTxPowerLevel(AdvertiseSettings.TX_POWER_HIGH)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                 .setConnectable(true).build();
         AdvertiseData ad = new AdvertiseData.Builder().addManufacturerData(COMPANY_ID, buf.array()).build();
         try { advertiser.stopAdvertising(advCallback); } catch (Exception ignored) {}
@@ -386,7 +386,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private synchronized byte[] execLocal(string method, String rawPath, byte[] body, String[] mimeOut) {
+    private synchronized byte[] execLocal(String method, String rawPath, byte[] body, String[] mimeOut) {
         try {
             String path = Uri.decode(rawPath);
             String query = "";
@@ -405,7 +405,7 @@ public class MainActivity extends Activity {
                 for (Route r : routes.values()) {
                     if (!f) sb.append(",");
                     f = false;
-                    sb.Append("{\"domain\":\"").append(esc(r.domain)).append("\",\"hops\":").append(r.hops).append(",\"rssi\":").append(r.rssi).append("}");
+                    sb.append("{\"domain\":\"").append(esc(r.domain)).append("\",\"hops\":").append(r.hops).append(",\"rssi\":").append(r.rssi).append("}");
                 }
                 sb.append("],\"messages\":[").append(String.join(",", shouts)).append("],\"media\":[");
                 File[] mf = new File(siteRoot, "media").listFiles();
@@ -513,6 +513,9 @@ public class MainActivity extends Activity {
                 if (d.length() > 17) d = d.substring(0, 12) + ".blue";
                 localDomain = d;
                 saveIdentity();
+                int id = 100000 + new Random().nextInt(99999999);
+                seenBeacons.add(id);
+                broadcastBeacon(id, (byte) 7, (byte) 0x02, (byte) 0, localDomain);
                 mime[0] = "application/json";
                 resp = ("{\"domain\":\"" + localDomain + "\"}").getBytes(StandardCharsets.UTF_8);
             } else if (url.startsWith("/api/broadcast") && "POST".equals(method)) {
