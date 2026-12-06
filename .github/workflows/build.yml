@@ -1,0 +1,25 @@
+name: Build BlueNet APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and Sign APK
+        run: |
+          BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
+          PLATFORM=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -n 1)
+          mkdir -p src/com/bluenet/mesh obj
+          cp MainActivity.java src/com/bluenet/mesh/
+          "$BUILD_TOOLS/aapt2" link -o unsigned.apk -I "$PLATFORM/android.jar" --manifest AndroidManifest.xml
+          javac --release 8 -classpath "$PLATFORM/android.jar" -d obj src/com/bluenet/mesh/MainActivity.java
+          "$BUILD_TOOLS/d8" --lib "$PLATFORM/android.jar" --output . obj/com/bluenet/mesh/*.class
+          zip -uj unsigned.apk classes.dex
+          "$BUILD_TOOLS/zipalign" -f -p 4 unsigned.apk aligned.apk
+          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=BlueNet,O=Mesh,C=NP"
+          "$BUILD_TOOLS/apksigner" sign --ks debug.keystore --ks-pass pass:android --out BlueNet.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlueNet-APK
+          path: BlueNet.apk
