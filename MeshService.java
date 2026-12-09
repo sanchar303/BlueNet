@@ -7,6 +7,7 @@ import android.bluetooth.le.*;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
@@ -16,7 +17,9 @@ import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.*;
+import java.util.zip.CRC32;
 
 public class MeshService extends Service {
     private static final String CHANNEL_ID = "bluenet_mesh_channel";
@@ -26,12 +29,12 @@ public class MeshService extends Service {
     private static final UUID REQ_UUID     = UUID.fromString("0000caf1-0000-1000-8000-00805f9b34fb");
     private static final UUID RESP_UUID    = UUID.fromString("0000caf2-0000-1000-8000-00805f9b34fb");
 
-    static class Route {
-        String domain;
+    static class PeerNode {
+        String nodeId;
         BluetoothDevice device;
-        int hops;
-        int rssi;
-        long ts;
+        int stateHash;
+        long lastSeen;
+        long lastSyncedHash;
     }
 
     static class Assembly {
@@ -45,20 +48,22 @@ public class MeshService extends Service {
     private BluetoothLeAdvertiser advertiser;
     private BluetoothGattServer gattServer;
     private BluetoothGattCharacteristic respChar;
+    private ScanCallback activeScanCallback;
     private final AdvertiseCallback advCallback = new AdvertiseCallback() {};
     private final Semaphore notifyAck = new Semaphore(0);
+    private final ReentrantLock gattClientLock = new ReentrantLock();
 
     private final Set<Integer> seenBeacons = Collections.synchronizedSet(new HashSet<>());
-    private final Map<String, Route> routes = new ConcurrentHashMap<>();
+    private final Map<String, PeerNode> peers = new ConcurrentHashMap<>();
     private final Map<Integer, Assembly> rxMap = new ConcurrentHashMap<>();
     private final Map<String, Integer> peerMtu = new ConcurrentHashMap<>();
-    private final List<String> shouts = Collections.synchronizedList(new ArrayList<>());
 
     private String nodeId;
-    private String localDomain;
     private File siteRoot;
-    private boolean httpRunning = false;
-    private boolean bleRunning = false;
+    private volatile boolean httpRunning = false;
+    private volatile boolean bleRunning = false;
+    private volatile boolean syncingNow = false;
+    private volatile String syncStatus = "Ready";
 
     @Override
     public void onCreate() {
@@ -74,7 +79,7 @@ public class MeshService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && "RESTART_BLE".equals(intent.getAction()) && !bleRunning) {
+        if (!bleRunning) {
             startBluetoothMesh();
         }
         return START_STICKY;
@@ -85,15 +90,21 @@ public class MeshService extends Service {
         return null;
     }
 
-    private void startForegroundNotification(String status) {
+    private boolean canUseBle() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED;
+        }
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void updateNotification(String text) {
         try {
-            if (Build.VERSION.SDK_INT >= 31 &&
-                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
+            if (!canUseBle()) return;
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= 26 && nm != null) {
-                NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "BlueNet Mesh Service", NotificationManager.IMPORTANCE_LOW);
+                NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "BlueNet Mesh Sync", NotificationManager.IMPORTANCE_LOW);
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
             }
@@ -105,46 +116,53 @@ public class MeshService extends Service {
                     ? new Notification.Builder(this, CHANNEL_ID)
                     : new Notification.Builder(this);
 
-            Notification notif = nb.setContentTitle("BlueNet • " + localDomain)
-                    .setContentText(status)
+            Notification notif = nb.setContentTitle("BlueNet Mesh")
+                    .setContentText(text)
                     .setSmallIcon(R.drawable.favicon)
                     .setContentIntent(pi)
                     .setOngoing(true)
                     .build();
-            startForeground(NOTIF_ID, notif);
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(NOTIF_ID, notif);
+            }
         } catch (Exception ignored) {}
     }
 
     private void initIdentity() {
-        File idFile = new File(siteRoot, "identity.txt");
+        File idFile = new File(siteRoot, "node_id.txt");
         try {
             if (idFile.exists()) {
-                String[] lines = new String(readBytes(new FileInputStream(idFile)), StandardCharsets.UTF_8).split("\n");
-                if (lines.length >= 2 && !lines[0].trim().isEmpty() && !lines[1].trim().isEmpty()) {
-                    nodeId = lines[0].trim();
-                    localDomain = lines[1].trim();
+                String saved = new String(readBytes(new FileInputStream(idFile)), StandardCharsets.UTF_8).trim();
+                if (saved.length() == 8) {
+                    nodeId = saved;
                     return;
                 }
             }
         } catch (Exception ignored) {}
-        nodeId = Integer.toHexString(0x1000 + new Random().nextInt(0xEFFF)).toUpperCase();
-        localDomain = "and-" + nodeId.toLowerCase() + ".blue";
-        saveIdentity();
-    }
-
-    private void saveIdentity() {
-        try (FileOutputStream fos = new FileOutputStream(new File(siteRoot, "identity.txt"))) {
-            fos.write((nodeId + "\n" + localDomain).getBytes(StandardCharsets.UTF_8));
+        nodeId = String.format(Locale.US, "%08X", new Random().nextInt());
+        try (FileOutputStream fos = new FileOutputStream(idFile)) {
+            fos.write(nodeId.getBytes(StandardCharsets.UTF_8));
         } catch (IOException ignored) {}
     }
 
+    private int computeDbFingerprint() {
+        CRC32 crc = new CRC32();
+        crc.update(readDbRaw("users").getBytes(StandardCharsets.UTF_8));
+        crc.update(readDbRaw("posts").getBytes(StandardCharsets.UTF_8));
+        crc.update(readDbRaw("videos").getBytes(StandardCharsets.UTF_8));
+        return (int) crc.getValue();
+    }
+
     private synchronized void startBluetoothMesh() {
-        if (bleRunning) return;
+        if (bleRunning || !canUseBle()) return;
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm == null) return;
         adapter = bm.getAdapter();
         if (adapter == null || !adapter.isEnabled()) {
-            startForegroundNotification("Turn on Bluetooth to join mesh");
+            syncStatus = "Turn on Bluetooth";
             return;
         }
 
@@ -201,82 +219,89 @@ public class MeshService extends Service {
             svc.addCharacteristic(respChar);
             if (gattServer != null) gattServer.addService(svc);
 
-            if (scanner != null) {
-                ScanSettings ss = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
-                ScanFilter sf = new ScanFilter.Builder().setManufacturerData(COMPANY_ID, new byte[]{0x53, 0x4B}).build();
-                scanner.startScan(Collections.singletonList(sf), ss, new ScanCallback() {
-                    @Override
-                    public void onScanResult(int cbType, ScanResult res) {
-                        ScanRecord rec = res.getScanRecord();
-                        if (rec == null) return;
-                        byte[] d = rec.getManufacturerSpecificData(COMPANY_ID);
-                        if (d == null || d.length < 9 || d[0] != 0x53 || d[1] != 0x4B) return;
-                        int id = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN).getInt(2);
-                        byte ttl = d[6], type = d[7], hops = d[8];
-                        String text = new String(d, 9, d.length - 9, StandardCharsets.UTF_8);
+            activeScanCallback = new ScanCallback() {
+                @Override
+                public void onScanResult(int cbType, ScanResult res) {
+                    ScanRecord rec = res.getScanRecord();
+                    if (rec == null) return;
+                    byte[] d = rec.getManufacturerSpecificData(COMPANY_ID);
+                    // Magic 'B','N' (0x42,0x4E) + beaconId(4) + ttl(1) + stateHash(4) + originNodeId(8) = 19 bytes
+                    if (d == null || d.length < 19 || d[0] != 0x42 || d[1] != 0x4E) return;
+                    ByteBuffer bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN);
+                    int beaconId = bb.getInt(2);
+                    byte ttl = d[6];
+                    int remoteHash = bb.getInt(7);
+                    String originId = new String(d, 11, 8, StandardCharsets.UTF_8);
 
-                        if (seenBeacons.add(id)) {
-                            int nextHops = hops + 1;
-                            if (type == 0x02 && !text.equals(localDomain)) {
-                                Route prev = routes.get(text);
-                                boolean isNew = (prev == null);
-                                if (isNew || nextHops <= prev.hops || (System.currentTimeMillis() - prev.ts) > 12000) {
-                                    Route r = new Route();
-                                    r.domain = text;
-                                    r.device = res.getDevice();
-                                    r.hops = nextHops;
-                                    r.rssi = res.getRssi();
-                                    r.ts = System.currentTimeMillis();
-                                    routes.put(text, r);
-                                    if (isNew) {
-                                        startForegroundNotification("Mesh Online • " + routes.size() + " peer(s)");
-                                        new Thread(() -> syncWithPeers()).start();
-                                    }
-                                }
-                            } else if (type == 0x01) {
-                                shouts.add("{\"sender\":\"" + res.getDevice().getAddress() + "\",\"text\":\"" + esc(text) + "\",\"hops\":" + nextHops + "}");
-                                while (shouts.size() > 80) shouts.remove(0);
+                    if (seenBeacons.add(beaconId)) {
+                        if (!originId.equals(nodeId)) {
+                            PeerNode p = peers.computeIfAbsent(originId, k -> new PeerNode());
+                            p.nodeId = originId;
+                            p.device = res.getDevice();
+                            p.stateHash = remoteHash;
+                            p.lastSeen = System.currentTimeMillis();
+
+                            int localHash = computeDbFingerprint();
+                            if (remoteHash != localHash && remoteHash != p.lastSyncedHash) {
+                                triggerInstantSync();
                             }
-                            if (ttl > 1) broadcastBeacon(id, (byte) (ttl - 1), type, (byte) nextHops, text);
+                        }
+                        if (ttl > 1) {
+                            broadcastStateBeacon(beaconId, (byte) (ttl - 1), remoteHash, originId);
                         }
                     }
-                });
-            }
+                }
+            };
 
+            resumeScan();
             bleRunning = true;
-            startForegroundNotification("Mesh Online • Scanning for peers");
+            syncStatus = "Mesh Active";
+            updateNotification("Auto-sync active • Zero-config Bluetooth mesh");
         } catch (SecurityException e) {
             return;
         }
 
+        // Periodic state beacon broadcaster (every 2.5s)
         new Thread(() -> {
             Random rng = new Random();
             while (bleRunning) {
-                int id = 100000 + rng.nextInt(99999999);
-                seenBeacons.add(id);
-                broadcastBeacon(id, (byte) 7, (byte) 0x02, (byte) 0, localDomain);
-                try { Thread.sleep(4500); } catch (InterruptedException ignored) {}
+                emitMyBeacon(rng);
+                try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
             }
         }).start();
 
+        // Background watchdog sync & stale cleanup (every 5s)
         new Thread(() -> {
             while (bleRunning) {
                 try {
-                    Thread.sleep(7000);
+                    Thread.sleep(5000);
                     long now = System.currentTimeMillis();
-                    rxMap.entrySet().removeIf(e -> (now - e.getValue().updated) > 30000);
-                    syncWithPeers();
+                    rxMap.entrySet().removeIf(e -> (now - e.getValue().updated) > 25000);
+                    peers.entrySet().removeIf(e -> (now - e.getValue().lastSeen) > 45000);
+                    int myHash = computeDbFingerprint();
+                    for (PeerNode p : peers.values()) {
+                        if (p.stateHash != myHash) {
+                            triggerInstantSync();
+                            break;
+                        }
+                    }
                 } catch (Exception ignored) {}
             }
         }).start();
     }
 
-    private synchronized void broadcastBeacon(int id, byte ttl, byte type, byte hops, String text) {
-        if (advertiser == null) return;
-        byte[] raw = text.getBytes(StandardCharsets.UTF_8);
-        if (raw.length > 17) raw = Arrays.copyOf(raw, 17);
-        ByteBuffer buf = ByteBuffer.allocate(9 + raw.length).order(ByteOrder.LITTLE_ENDIAN);
-        buf.put((byte) 0x53).put((byte) 0x4B).putInt(id).put(ttl).put(type).put(hops).put(raw);
+    private void emitMyBeacon(Random rng) {
+        int id = 100000 + rng.nextInt(99999999);
+        seenBeacons.add(id);
+        broadcastStateBeacon(id, (byte) 7, computeDbFingerprint(), nodeId);
+    }
+
+    private synchronized void broadcastStateBeacon(int beaconId, byte ttl, int stateHash, String originId) {
+        if (advertiser == null || !canUseBle()) return;
+        byte[] idBytes = originId.getBytes(StandardCharsets.UTF_8);
+        if (idBytes.length < 8) return;
+        ByteBuffer buf = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN);
+        buf.put((byte) 0x42).put((byte) 0x4E).putInt(beaconId).put(ttl).putInt(stateHash).put(idBytes, 0, 8);
 
         AdvertiseSettings as = new AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
@@ -287,36 +312,107 @@ public class MeshService extends Service {
         try { advertiser.startAdvertising(as, ad, advCallback); } catch (Exception ignored) {}
     }
 
-    private synchronized void handleGattRequest(BluetoothDevice caller, int reqId, byte[] raw) {
-        if (gattServer == null || respChar == null) return;
-        int[] nl = new int[4];
-        int found = 0;
-        for (int i = 0; i < raw.length && found < 4; i++) {
-            if (raw[i] == (byte) '\n') nl[found++] = i;
+    private void pauseScan() {
+        if (scanner != null && activeScanCallback != null && canUseBle()) {
+            try { scanner.stopScan(activeScanCallback); } catch (Exception ignored) {}
         }
-        if (found < 4) return;
+    }
 
-        String target = new String(raw, 0, nl[0], StandardCharsets.UTF_8).trim().toLowerCase();
-        String method = new String(raw, nl[0] + 1, nl[1] - nl[0] - 1, StandardCharsets.UTF_8).trim();
-        String path   = new String(raw, nl[1] + 1, nl[2] - nl[1] - 1, StandardCharsets.UTF_8).trim();
-        byte[] body   = Arrays.copyOfRange(raw, nl[3] + 1, raw.length);
+    private void resumeScan() {
+        if (scanner != null && activeScanCallback != null && canUseBle()) {
+            try {
+                ScanSettings ss = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
+                ScanFilter sf = new ScanFilter.Builder().setManufacturerData(COMPANY_ID, new byte[]{0x42, 0x4E}).build();
+                scanner.startScan(Collections.singletonList(sf), ss, activeScanCallback);
+            } catch (Exception ignored) {}
+        }
+    }
 
-        byte[] resp;
-        if (target.equals(localDomain) || target.equals("local.blue")) {
-            String[] mimeOut = new String[]{"text/html"};
-            byte[] data = execLocal(method, path, body, mimeOut);
-            byte[] hdr = ("200|" + mimeOut[0] + "\n").getBytes(StandardCharsets.UTF_8);
-            resp = concat(hdr, data);
-        } else {
-            Route r = routes.get(target);
-            if (r == null) {
-                resp = ("502|text/html\n<h2>No route to " + target + "</h2>").getBytes(StandardCharsets.UTF_8);
-            } else {
-                String[] mimeOut = new String[]{"text/html"};
-                byte[] fwd = forwardGatt(r.device, target, method, path, body, mimeOut);
-                resp = concat(("200|" + mimeOut[0] + "\n").getBytes(StandardCharsets.UTF_8), fwd);
+    private void triggerInstantSync() {
+        if (syncingNow) return;
+        new Thread(this::syncAllPeersNow).start();
+    }
+
+    private void syncAllPeersNow() {
+        if (peers.isEmpty() || !canUseBle()) return;
+        if (!gattClientLock.tryLock()) return;
+        syncingNow = true;
+        try {
+            // Brief randomized jitter prevents two phones from initiating GATT simultaneously
+            Thread.sleep(150 + new Random().nextInt(650));
+            pauseScan();
+            byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+
+            for (PeerNode p : new ArrayList<>(peers.values())) {
+                try {
+                    syncStatus = "Syncing with mesh...";
+                    updateNotification("Syncing BlueTube & BlueGram...");
+                    byte[] resp = callPeerGatt(p.device, "POST", "/_mesh/sync", myBundle);
+                    if (resp != null && resp.length > 0) {
+                        String remoteBundle = new String(resp, StandardCharsets.UTF_8);
+                        if (remoteBundle.startsWith("{")) {
+                            mergeMeshBundle(remoteBundle);
+                            p.lastSyncedHash = computeDbFingerprint();
+                            downloadMissingMediaFromPeer(p.device);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            emitMyBeacon(new Random());
+            syncStatus = peers.isEmpty() ? "Mesh Active" : ("Synced • " + peers.size() + " nearby");
+            updateNotification(syncStatus);
+        } catch (Exception ignored) {
+        } finally {
+            resumeScan();
+            syncingNow = false;
+            gattClientLock.unlock();
+        }
+    }
+
+    private void downloadMissingMediaFromPeer(BluetoothDevice dev) {
+        String vidsJson = readDbRaw("videos");
+        List<String> objs = extractJsonObjects(vidsJson);
+        File mediaDir = new File(siteRoot, "media");
+        for (String o : objs) {
+            boolean deleted = o.contains("\"deleted\":true");
+            String fn = extractJsonString(o, "fileName");
+            if (fn.isEmpty()) continue;
+            File localFile = new File(mediaDir, new File(fn).getName());
+            if (deleted) {
+                if (localFile.exists()) localFile.delete();
+                continue;
+            }
+            if (!localFile.exists() || localFile.length() == 0) {
+                try {
+                    syncStatus = "Downloading video...";
+                    updateNotification("Downloading video over Bluetooth...");
+                    byte[] data = callPeerGatt(dev, "GET", "/_mesh/file?name=" + Uri.encode(fn), new byte[0]);
+                    if (data != null && data.length > 64) {
+                        try (FileOutputStream fos = new FileOutputStream(localFile)) {
+                            fos.write(data);
+                        }
+                    }
+                } catch (Exception ignored) {}
             }
         }
+    }
+
+    private synchronized void handleGattRequest(BluetoothDevice caller, int reqId, byte[] raw) {
+        if (gattServer == null || respChar == null || !canUseBle()) return;
+        int nl1 = -1, nl2 = -1;
+        for (int i = 0; i < raw.length; i++) {
+            if (raw[i] == (byte) '\n') {
+                if (nl1 < 0) nl1 = i;
+                else { nl2 = i; break; }
+            }
+        }
+        if (nl2 < 0) return;
+
+        String method = new String(raw, 0, nl1, StandardCharsets.UTF_8).trim();
+        String path   = new String(raw, nl1 + 1, nl2 - nl1 - 1, StandardCharsets.UTF_8).trim();
+        byte[] body   = Arrays.copyOfRange(raw, nl2 + 1, raw.length);
+
+        byte[] resp = execMeshInternal(method, path, body);
 
         int mtu = peerMtu.getOrDefault(caller.getAddress(), 23);
         int chunk = Math.max(8, Math.min(460, mtu - 16));
@@ -336,7 +432,42 @@ public class MeshService extends Service {
         }
     }
 
-    private byte[] forwardGatt(BluetoothDevice dev, String target, String method, String path, byte[] body, String[] mimeOut) {
+    private byte[] execMeshInternal(String method, String rawPath, byte[] body) {
+        String path = Uri.decode(rawPath);
+        String query = "";
+        int q = path.indexOf('?');
+        if (q >= 0) { query = path.substring(q + 1); path = path.substring(0, q); }
+
+        if (path.equals("/_mesh/sync")) {
+            if ("POST".equals(method) && body != null && body.length > 0) {
+                mergeMeshBundle(new String(body, StandardCharsets.UTF_8));
+            }
+            return buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+        }
+        if (path.equals("/_mesh/file")) {
+            String name = "";
+            for (String kv : query.split("&")) {
+                if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
+            }
+            File f = new File(new File(siteRoot, "media"), name);
+            if (f.exists() && f.isFile()) {
+                try { return readBytes(new FileInputStream(f)); } catch (Exception ignored) {}
+            }
+            return new byte[0];
+        }
+        return new byte[0];
+    }
+
+    private byte[] callPeerGatt(BluetoothDevice dev, String method, String path, byte[] body) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            byte[] res = attemptPeerGatt(dev, method, path, body);
+            if (res != null && res.length > 0) return res;
+            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+        }
+        return new byte[0];
+    }
+
+    private byte[] attemptPeerGatt(BluetoothDevice dev, String method, String path, byte[] body) {
         CompletableFuture<byte[]> future = new CompletableFuture<>();
         int reqId = 100000 + new Random().nextInt(99999999);
         Map<Integer, byte[]> parts = new ConcurrentHashMap<>();
@@ -344,105 +475,109 @@ public class MeshService extends Service {
         final int[] chunkSz = new int[]{18};
         final Semaphore writeAck = new Semaphore(0);
 
-        try {
-            dev.connectGatt(this, false, new BluetoothGattCallback() {
-                @Override
-                public void onConnectionStateChange(BluetoothGatt g, int s, int ns) {
-                    try {
-                        if (ns == BluetoothProfile.STATE_CONNECTED) {
-                            g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                            g.requestMtu(512);
-                        } else if (ns == BluetoothProfile.STATE_DISCONNECTED && !future.isDone()) {
-                            future.complete("Peer disconnected".getBytes(StandardCharsets.UTF_8));
-                            g.close();
-                        }
-                    } catch (SecurityException ignored) {}
-                }
-
-                @Override
-                public void onMtuChanged(BluetoothGatt g, int mtu, int s) {
-                    chunkSz[0] = Math.max(8, Math.min(460, mtu - 16));
-                    try { g.discoverServices(); } catch (SecurityException ignored) {}
-                }
-
-                @Override
-                public void onServicesDiscovered(BluetoothGatt g, int s) {
-                    BluetoothGattService svc = g.getService(SERVICE_UUID);
-                    if (svc == null) { future.complete("Service missing".getBytes(StandardCharsets.UTF_8)); return; }
-                    BluetoothGattCharacteristic cResp = svc.getCharacteristic(RESP_UUID);
-                    try {
-                        g.setCharacteristicNotification(cResp, true);
-                        BluetoothGattDescriptor d = cResp.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"));
-                        d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                        g.writeDescriptor(d);
-                    } catch (SecurityException ignored) {}
-                }
-
-                @Override
-                public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int s) {
-                    new Thread(() -> {
-                        try {
-                            BluetoothGattCharacteristic cReq = g.getService(SERVICE_UUID).getCharacteristic(REQ_UUID);
-                            cReq.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                            byte[] full = concat((target + "\n" + method + "\n" + path + "\napplication/octet-stream\n").getBytes(StandardCharsets.UTF_8), body);
-                            int tot = Math.max(1, (int) Math.ceil((double) full.length / chunkSz[0]));
-                            for (int i = 0; i < tot; i++) {
-                                int off = i * chunkSz[0], len = Math.min(chunkSz[0], full.length - off);
-                                ByteBuffer pkt = ByteBuffer.allocate(12 + len).order(ByteOrder.LITTLE_ENDIAN);
-                                pkt.putInt(reqId).putInt(i).putInt(tot).put(full, off, len);
-                                cReq.setValue(pkt.array());
-                                writeAck.drainPermits();
-                                if (!g.writeCharacteristic(cReq)) break;
-                                writeAck.tryAcquire(3, TimeUnit.SECONDS);
-                            }
-                        } catch (Exception ignored) {}
-                    }).start();
-                }
-
-                @Override
-                public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
-                    writeAck.release();
-                }
-
-                @Override
-                public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
-                    byte[] v = c.getValue();
-                    if (v == null || v.length < 12) return;
-                    ByteBuffer b = ByteBuffer.wrap(v).order(ByteOrder.LITTLE_ENDIAN);
-                    if (b.getInt(0) != reqId) return;
-                    int idx = b.getInt(4);
-                    expected[0] = b.getInt(8);
-                    parts.put(idx, Arrays.copyOfRange(v, 12, v.length));
-                    if (expected[0] > 0 && parts.size() >= expected[0]) {
-                        ByteArrayOutputStream out = new ByteArrayOutputStream();
-                        for (int i = 0; i < expected[0]; i++) {
-                            byte[] p = parts.get(i);
-                            if (p != null) out.write(p, 0, p.length);
-                        }
-                        future.complete(out.toByteArray());
-                        try { g.close(); } catch (SecurityException ignored) {}
+        BluetoothGattCallback cb = new BluetoothGattCallback() {
+            @Override
+            public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+                try {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                        g.requestMtu(512);
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        if (!future.isDone()) future.complete(new byte[0]);
+                        g.close();
                     }
+                } catch (SecurityException ignored) {
+                    if (!future.isDone()) future.complete(new byte[0]);
                 }
-            });
-        } catch (SecurityException e) {
-            return ("Permission error: " + e.getMessage()).getBytes(StandardCharsets.UTF_8);
-        }
-
-        try {
-            byte[] all = future.get(60, TimeUnit.SECONDS);
-            int nl = -1;
-            for (int i = 0; i < all.length; i++) if (all[i] == '\n') { nl = i; break; }
-            if (nl > 0) {
-                String[] h = new String(all, 0, nl, StandardCharsets.UTF_8).split("\\|");
-                if (h.length >= 2) mimeOut[0] = h[1];
-                return Arrays.copyOfRange(all, nl + 1, all.length);
             }
-            return all;
+
+            @Override
+            public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
+                chunkSz[0] = Math.max(8, Math.min(460, mtu - 16));
+                try { g.discoverServices(); } catch (SecurityException ignored) {}
+            }
+
+            @Override
+            public void onServicesDiscovered(BluetoothGatt g, int status) {
+                BluetoothGattService svc = g.getService(SERVICE_UUID);
+                if (svc == null) {
+                    if (!future.isDone()) future.complete(new byte[0]);
+                    try { g.disconnect(); } catch (SecurityException ignored) {}
+                    return;
+                }
+                BluetoothGattCharacteristic cResp = svc.getCharacteristic(RESP_UUID);
+                try {
+                    g.setCharacteristicNotification(cResp, true);
+                    BluetoothGattDescriptor d = cResp.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"));
+                    d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    g.writeDescriptor(d);
+                } catch (SecurityException ignored) {}
+            }
+
+            @Override
+            public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
+                new Thread(() -> {
+                    try {
+                        BluetoothGattCharacteristic cReq = g.getService(SERVICE_UUID).getCharacteristic(REQ_UUID);
+                        cReq.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                        byte[] full = concat((method + "\n" + path + "\n").getBytes(StandardCharsets.UTF_8), body);
+                        int tot = Math.max(1, (int) Math.ceil((double) full.length / chunkSz[0]));
+                        for (int i = 0; i < tot; i++) {
+                            int off = i * chunkSz[0], len = Math.min(chunkSz[0], full.length - off);
+                            ByteBuffer pkt = ByteBuffer.allocate(12 + len).order(ByteOrder.LITTLE_ENDIAN);
+                            pkt.putInt(reqId).putInt(i).putInt(tot).put(full, off, len);
+                            cReq.setValue(pkt.array());
+                            writeAck.drainPermits();
+                            if (!g.writeCharacteristic(cReq)) break;
+                            writeAck.tryAcquire(3, TimeUnit.SECONDS);
+                        }
+                    } catch (Exception ignored) {}
+                }).start();
+            }
+
+            @Override
+            public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+                writeAck.release();
+            }
+
+            @Override
+            public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+                byte[] v = c.getValue();
+                if (v == null || v.length < 12) return;
+                ByteBuffer b = ByteBuffer.wrap(v).order(ByteOrder.LITTLE_ENDIAN);
+                if (b.getInt(0) != reqId) return;
+                int idx = b.getInt(4);
+                expected[0] = b.getInt(8);
+                parts.put(idx, Arrays.copyOfRange(v, 12, v.length));
+                if (expected[0] > 0 && parts.size() >= expected[0]) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    for (int i = 0; i < expected[0]; i++) {
+                        byte[] p = parts.get(i);
+                        if (p != null) out.write(p, 0, p.length);
+                    }
+                    if (!future.isDone()) future.complete(out.toByteArray());
+                    try { g.disconnect(); } catch (SecurityException ignored) {}
+                }
+            }
+        };
+
+        BluetoothGatt gatt = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE);
+            } else {
+                gatt = dev.connectGatt(this, false, cb);
+            }
+            return future.get(45, TimeUnit.SECONDS);
         } catch (Exception e) {
-            return ("Relay timeout: " + e.getMessage()).getBytes(StandardCharsets.UTF_8);
+            if (gatt != null) {
+                try { gatt.disconnect(); gatt.close(); } catch (SecurityException ignored) {}
+            }
+            return new byte[0];
         }
     }
 
+    // --- CRDT Shared Database Engine ---
     private List<String> extractJsonObjects(String arrJson) {
         List<String> list = new ArrayList<>();
         if (arrJson == null) return list;
@@ -539,18 +674,6 @@ public class MeshService extends Service {
         writeDbRaw("videos", mergeCollectionJson(readDbRaw("videos"), extractTopLevelArray(bundle, "videos"), "id"));
     }
 
-    private void syncWithPeers() {
-        if (routes.isEmpty()) return;
-        byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
-        for (Route r : routes.values()) {
-            try {
-                String[] mime = new String[]{"application/json"};
-                byte[] res = forwardGatt(r.device, r.domain, "POST", "/_mesh/sync", myBundle, mime);
-                mergeMeshBundle(new String(res, StandardCharsets.UTF_8));
-            } catch (Exception ignored) {}
-        }
-    }
-
     private synchronized byte[] execLocal(String method, String rawPath, byte[] body, String[] mimeOut) {
         try {
             String path = Uri.decode(rawPath);
@@ -560,35 +683,16 @@ public class MeshService extends Service {
             String rel = path.replaceFirst("^/+", "");
             if (rel.isEmpty()) rel = "index.html";
 
-            if (rel.equals("api/state")) {
+            if (rel.equals("api/status")) {
                 mimeOut[0] = "application/json";
-                StringBuilder sb = new StringBuilder("{\"nodeId\":\"" + nodeId + "\",\"domain\":\"" + localDomain + "\",\"bleActive\":" + bleRunning + ",\"routes\":[");
-                boolean f = true;
-                for (Route r : routes.values()) {
-                    if (!f) sb.append(",");
-                    f = false;
-                    sb.append("{\"domain\":\"").append(esc(r.domain)).append("\",\"hops\":").append(r.hops).append(",\"rssi\":").append(r.rssi).append("}");
-                }
-                sb.append("],\"messages\":[").append(String.join(",", shouts)).append("],\"apps\":[");
-                File[] hf = siteRoot.listFiles((dir, name) -> name.endsWith(".html"));
-                f = true;
-                if (hf != null) {
-                    for (File x : hf) {
-                        if (!f) sb.append(",");
-                        f = false;
-                        sb.append("\"").append(esc(x.getName())).append("\"");
-                    }
-                }
-                sb.append("]}");
-                return sb.toString().getBytes(StandardCharsets.UTF_8);
+                return ("{\"bleActive\":" + bleRunning + ",\"syncing\":" + syncingNow + ",\"status\":\"" + esc(syncStatus) + "\"}").getBytes(StandardCharsets.UTF_8);
             }
 
-            if (rel.equals("_mesh/sync")) {
+            if (rel.equals("api/sync") && "POST".equals(method)) {
                 mimeOut[0] = "application/json";
-                if ("POST".equals(method) && body != null && body.length > 0) {
-                    mergeMeshBundle(new String(body, StandardCharsets.UTF_8));
-                }
-                return buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+                emitMyBeacon(new Random());
+                triggerInstantSync();
+                return "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
             }
 
             if (rel.startsWith("_bluedb/")) {
@@ -600,7 +704,8 @@ public class MeshService extends Service {
                     String keyField = col.equals("users") ? "u" : "id";
                     if (payload.startsWith("[")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), payload, keyField));
                     else if (payload.startsWith("{")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), "[" + payload + "]", keyField));
-                    new Thread(() -> syncWithPeers()).start();
+                    emitMyBeacon(new Random());
+                    triggerInstantSync();
                     return "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
                 }
                 return readDbRaw(col).getBytes(StandardCharsets.UTF_8);
@@ -616,12 +721,11 @@ public class MeshService extends Service {
 
             if (rel.equals("_upload") && "POST".equals(method)) {
                 mimeOut[0] = "application/json";
-                String name = "item_" + System.currentTimeMillis() + ".bin", folder = "";
+                String name = "vid_" + System.currentTimeMillis() + ".mp4";
                 for (String kv : query.split("&")) {
                     if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
-                    if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
                 }
-                File dir = folder.isEmpty() ? siteRoot : new File(siteRoot, folder);
+                File dir = new File(siteRoot, "media");
                 dir.mkdirs();
                 try (FileOutputStream fos = new FileOutputStream(new File(dir, name))) { fos.write(body); }
                 return "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
@@ -637,7 +741,7 @@ public class MeshService extends Service {
             }
         } catch (Exception ignored) {}
         mimeOut[0] = "text/html; charset=utf-8";
-        return ("<h2>404 - Page not found on " + localDomain + "</h2>").getBytes(StandardCharsets.UTF_8);
+        return "<h2>Not found</h2>".getBytes(StandardCharsets.UTF_8);
     }
 
     private void startLocalHttpServer() {
@@ -682,47 +786,7 @@ public class MeshService extends Service {
             }
 
             String[] mime = new String[]{"text/html; charset=utf-8"};
-            byte[] resp;
-            if (url.startsWith("/api/sync") && "POST".equals(method)) {
-                syncWithPeers();
-                mime[0] = "application/json";
-                resp = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
-            } else if (url.startsWith("/api/domain") && "POST".equals(method)) {
-                String d = new String(body, StandardCharsets.UTF_8).trim().toLowerCase().replaceAll("[^a-z0-9.-]", "");
-                if (!d.endsWith(".blue")) d += ".blue";
-                if (d.length() > 17) d = d.substring(0, 12) + ".blue";
-                localDomain = d;
-                saveIdentity();
-                startForegroundNotification("Mesh Online • " + routes.size() + " peer(s)");
-                int id = 100000 + new Random().nextInt(99999999);
-                seenBeacons.add(id);
-                broadcastBeacon(id, (byte) 7, (byte) 0x02, (byte) 0, localDomain);
-                mime[0] = "application/json";
-                resp = ("{\"domain\":\"" + localDomain + "\"}").getBytes(StandardCharsets.UTF_8);
-            } else if (url.startsWith("/api/broadcast") && "POST".equals(method)) {
-                String txt = new String(body, StandardCharsets.UTF_8).trim();
-                int id = 100000 + new Random().nextInt(99999999);
-                seenBeacons.add(id);
-                broadcastBeacon(id, (byte) 7, (byte) 0x01, (byte) 0, txt);
-                shouts.add("{\"sender\":\"" + localDomain + "\",\"text\":\"" + esc(txt) + "\",\"hops\":0}");
-                mime[0] = "application/json";
-                resp = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
-            } else if (url.startsWith("/surf/")) {
-                String rest = url.substring(6);
-                int sl = rest.indexOf('/');
-                String dom = (sl >= 0 ? rest.substring(0, sl) : rest).toLowerCase();
-                String sub = (sl >= 0 ? rest.substring(sl) : "/index.html");
-                if (dom.equals(localDomain) || dom.equals("local.blue")) {
-                    resp = execLocal(method, sub, body, mime);
-                } else {
-                    Route r = routes.get(dom);
-                    resp = (r == null)
-                            ? ("<h2>Domain " + dom + " not reachable in mesh</h2>").getBytes(StandardCharsets.UTF_8)
-                            : forwardGatt(r.device, dom, method, sub, body, mime);
-                }
-            } else {
-                resp = execLocal(method, url, body, mime);
-            }
+            byte[] resp = execLocal(method, url, body, mime);
 
             if (rangeHdr != null && rangeHdr.startsWith("bytes=") && resp.length > 0) {
                 String[] parts = rangeHdr.substring(6).split("-");
@@ -752,123 +816,40 @@ public class MeshService extends Service {
         String sharedCss =
             "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}" +
             "body{margin:0;min-height:100dvh;font-family:system-ui,-apple-system,sans-serif;background:radial-gradient(circle at 15% 10%,#111c33,#070b12 60%);color:#e6edf3;padding:14px;user-select:none}" +
-            ".nav{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:10px}" +
-            ".pill{display:inline-flex;align-items:center;justify-content:center;padding:9px 16px;border-radius:999px;background:rgba(56,139,253,0.16);border:1px solid rgba(88,166,255,0.45);color:#58a6ff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;box-shadow:inset 0 1px 0 rgba(255,255,255,0.12)}" +
+            ".topbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px}" +
+            ".tabs{display:flex;gap:8px}" +
+            ".pill{display:inline-flex;align-items:center;justify-content:center;padding:9px 16px;border-radius:999px;background:rgba(56,139,253,0.14);border:1px solid rgba(88,166,255,0.4);color:#58a6ff;font-weight:700;font-size:13px;text-decoration:none;white-space:nowrap}" +
             ".pill:active{transform:scale(0.97)}" +
+            ".pill.active-r{background:#f85149;border-color:#f85149;color:#fff}" +
+            ".pill.active-g{background:#3fb950;border-color:#3fb950;color:#070b12}" +
             ".pill.g{background:rgba(63,185,80,0.16);border-color:rgba(63,185,80,0.45);color:#3fb950}" +
             ".pill.r{background:rgba(248,81,73,0.16);border-color:rgba(248,81,73,0.45);color:#ff7b72}" +
-            ".pill.p{background:rgba(210,168,255,0.16);border-color:rgba(210,168,255,0.45);color:#d2a8ff}" +
             ".pill.liked{background:#3fb950;color:#070b12;border-color:#3fb950}" +
-            ".card{background:rgba(20,27,40,0.78);border:1px solid rgba(255,255,255,0.09);border-radius:22px;padding:16px;margin-top:12px;box-shadow:0 10px 28px rgba(0,0,0,0.45),inset 0 1px 0 rgba(255,255,255,0.06)}" +
+            ".sync-pill{font-size:11px;font-weight:700;padding:6px 12px;border-radius:999px;background:rgba(63,185,80,0.14);border:1px solid rgba(63,185,80,0.4);color:#3fb950}" +
+            ".card{background:rgba(20,27,40,0.82);border:1px solid rgba(255,255,255,0.09);border-radius:22px;padding:16px;margin-top:12px;box-shadow:0 10px 28px rgba(0,0,0,0.45)}" +
             "input,textarea,select{width:100%;background:#0b101b;border:1px solid #2b3548;color:#fff;padding:11px 15px;border-radius:16px;margin:6px 0;font-size:14px;outline:none;font-family:inherit}" +
-            "input:focus,textarea:focus{border-color:#58a6ff;box-shadow:0 0 0 2px rgba(88,166,255,0.2)}" +
+            "input:focus,textarea:focus{border-color:#58a6ff}" +
             ".toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#161f30;border:1px solid #58a6ff;color:#fff;padding:10px 20px;border-radius:999px;font-size:13px;z-index:999;display:none;box-shadow:0 8px 24px rgba(0,0,0,0.6)}";
 
-        String toastJs =
-            "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',2400);}";
+        String statusJs =
+            "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',2400);}" +
+            "async function pollStatus(){try{const s=await(await fetch('/api/status')).json();const b=document.getElementById('syncBadge');b.textContent=s.status;b.style.color=s.bleActive?'#3fb950':'#ff7b72';b.style.borderColor=s.bleActive?'rgba(63,185,80,.4)':'rgba(248,81,73,.4)';}catch(e){}}" +
+            "setInterval(pollStatus,2000);pollStatus();";
 
-        String indexHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss + "</style></head><body oncontextmenu='return false'>" +
-            "<div class='nav'>" +
-            "<a class='pill g' href='social.html'>BlueGram</a>" +
-            "<a class='pill r' href='bluetube.html'>BlueTube</a>" +
-            "<a class='pill p' href='studio.html'>App Studio</a>" +
-            "<div class='pill' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Mesh synced');load();})\">Sync Mesh</div>" +
-            "</div>" +
-            "<div class='card' style='margin-top:0'>" +
-            "<div style='display:flex;justify-content:space-between;align-items:center'>" +
-            "<div><div style='font-size:11px;color:#8b949e;letter-spacing:1px'>ACTIVE BLUETOOTH NODE</div><div id='dom' style='font-size:18px;font-weight:800;color:#3fb950'>...</div></div>" +
-            "<div id='bleBadge' style='font-size:11px;padding:5px 11px;border-radius:999px;background:rgba(63,185,80,.15);color:#3fb950'>BLE ACTIVE</div>" +
-            "</div>" +
-            "<div style='display:flex;gap:8px;margin-top:10px'>" +
-            "<input id='u' tabindex='1' style='margin:0' placeholder='Surf .blue domain (e.g. sanchar.blue)' onkeydown=\"if(event.key==='Enter')surf()\">" +
-            "<div class='pill' tabindex='2' onclick='surf()'>Surf</div>" +
-            "</div></div>" +
-            "<div class='card'><b>Claim Custom .blue Domain</b>" +
-            "<div style='display:flex;gap:8px;margin-top:6px'>" +
-            "<input id='nd' tabindex='3' style='margin:0' placeholder='e.g. sanchar.blue' onkeydown=\"if(event.key==='Enter')claim()\">" +
-            "<div class='pill g' tabindex='4' onclick='claim()'>Claim</div>" +
-            "</div></div>" +
-            "<div class='card'><b>Discovered Mesh Nodes (1–7 Hops)</b><div id='rt' style='margin-top:6px'></div></div>" +
-            "<div class='card'><b>Airwave Shoutbox (17B BLE Beacon)</b>" +
-            "<div style='display:flex;gap:8px;margin-top:6px'>" +
-            "<input id='sh' tabindex='5' style='margin:0' placeholder='Broadcast across hops + Enter' onkeydown=\"if(event.key==='Enter')shout()\">" +
-            "<div class='pill' tabindex='6' onclick='shout()'>Send</div>" +
-            "</div><div id='sl' style='margin-top:10px;max-height:220px;overflow-y:auto;font-size:13px;user-select:text'></div></div>" +
-            "<div id='toast' class='toast'></div>" +
-            "<script>" + toastJs +
-            "function surf(){let v=u.value.trim().toLowerCase();if(!v)return;if(!v.includes('.'))v+='.blue';location.href='/surf/'+v+(v.includes('/')?'':'/index.html');}" +
-            "async function claim(){if(!nd.value.trim())return;const r=await(await fetch('/api/domain',{method:'POST',body:nd.value})).json();nd.value='';toast('Claimed '+r.domain);load();}" +
-            "async function shout(){if(!sh.value.trim())return;await fetch('/api/broadcast',{method:'POST',body:sh.value});sh.value='';toast('Broadcast sent');load();}" +
-            "async function load(){const d=await(await fetch('/api/state')).json();dom.textContent=d.domain;" +
-            "bleBadge.textContent=d.bleActive?'BLE MESH LIVE':'ENABLE BLUETOOTH';bleBadge.style.color=d.bleActive?'#3fb950':'#ff7b72';" +
-            "rt.innerHTML=d.routes.length?d.routes.map(r=>`<div style='padding:10px;background:rgba(255,255,255,.03);border-radius:14px;margin-top:8px'><b>${r.domain}</b> <small style='color:#8b949e'>(${r.hops} hop &bull; ${r.rssi} dBm)</small><div style='margin-top:6px;display:flex;gap:6px;flex-wrap:wrap'><a class='pill' href='/surf/${r.domain}/index.html'>Site</a><a class='pill g' href='/surf/${r.domain}/social.html'>BlueGram</a><a class='pill r' href='/surf/${r.domain}/bluetube.html'>BlueTube</a></div></div>`).join(''):'<div style=\"color:#8b949e;font-size:13px;margin-top:6px\">Scanning nearby phones...</div>';" +
-            "sl.innerHTML=d.messages.slice().reverse().map(m=>`<div style='padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)'><b>${m.sender} (${m.hops}h):</b> ${m.text}</div>`).join('');}" +
-            "setInterval(load,2500);load();</script></body></html>";
-
-        String socialHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss +
-            ".av{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:999px;font-weight:800;color:#070b12;margin-right:10px;flex-shrink:0}" +
-            ".cmt{background:rgba(0,0,0,.32);padding:8px 12px;border-radius:14px;margin-top:6px;font-size:13px;display:flex;justify-content:space-between;align-items:center}" +
-            "</style></head><body oncontextmenu='return false'>" +
-            "<div class='nav'>" +
-            "<a class='pill' href='index.html'>&larr; Hub</a>" +
-            "<a class='pill r' href='bluetube.html'>BlueTube</a>" +
-            "<div class='pill g' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Feed synced');loadAll();})\">Sync Feed</div>" +
-            "</div>" +
-            "<div class='card' id='lc' style='margin-top:0'>" +
-            "<h3 style='margin:0 0 6px'>BlueGram Global Account</h3>" +
-            "<div style='color:#8b949e;font-size:12px;margin-bottom:6px'>Works across every device on the Bluetooth mesh.</div>" +
-            "<input id='u' tabindex='1' placeholder='Username (e.g. sanchu)' onkeydown=\"if(event.key==='Enter')p.focus()\">" +
-            "<input id='p' tabindex='2' type='password' placeholder='Passcode (Press Enter)' onkeydown=\"if(event.key==='Enter')auth()\">" +
-            "<div class='pill g' tabindex='3' onclick='auth()'>Sign In / Register</div>" +
-            "</div>" +
-            "<div class='card' id='pc' style='display:none;margin-top:0'>" +
-            "<div style='display:flex;justify-content:space-between;align-items:center'>" +
-            "<div style='display:flex;align-items:center'><div id='pav' class='av'>U</div><div><b id='ptit'></b> <span id='pbdg' style='font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(88,166,255,.18);color:#58a6ff'></span><div id='pbio' style='color:#8b949e;font-size:12px;margin-top:2px'></div></div></div>" +
-            "<div style='display:flex;gap:6px'><div class='pill' onclick=\"ep.style.display=ep.style.display==='none'?'block':'none'\">Edit</div><div class='pill r' onclick='logout()'>Out</div></div>" +
-            "</div>" +
-            "<div id='ep' style='display:none;margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08)'>" +
-            "<input id='dn' placeholder='Display Name'>" +
-            "<input id='bg' placeholder='Status Badge (e.g. Mesh Architect)'>" +
-            "<input id='bi' placeholder='Bio'>" +
-            "<select id='cl'><option value='#3fb950'>Emerald Green</option><option value='#58a6ff'>Cyber Blue</option><option value='#ff7b72'>Coral Red</option><option value='#d2a8ff'>Neon Purple</option><option value='#f0883e'>Retro Amber</option></select>" +
-            "<div class='pill g' onclick='saveProf()'>Save Profile</div>" +
-            "</div></div>" +
-            "<div class='card'><textarea id='pt' tabindex='4' rows='3' placeholder='Share a post with the mesh...'></textarea>" +
-            "<div class='pill g' tabindex='5' onclick='pub()'>Publish Post</div></div>" +
-            "<div id='fd'></div>" +
-            "<div id='toast' class='toast'></div>" +
-            "<script>" + toastJs +
-            "let cu=localStorage.getItem('bg_u')||'',users=[],posts=[];" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
-            "function logout(){cu='';localStorage.removeItem('bg_u');renderProf();renderFeed();toast('Signed out');}" +
-            "async function auth(){const uv=u.value.trim().toLowerCase(),pv=p.value.trim();if(!uv||!pv){toast('Enter username & passcode');return;}users=await(await fetch('_bluedb/users')).json();const f=users.find(x=>x.u===uv);if(f&&f.p!==pv){toast('Wrong passcode for @'+uv);return;}if(!f)await fetch('_bluedb/users',{method:'POST',body:JSON.stringify({u:uv,p:pv,displayName:uv,badge:'Explorer',bio:'BlueNet Mesh Member',color:'#3fb950',updatedAt:Date.now()})});cu=uv;localStorage.setItem('bg_u',cu);toast('Welcome @'+cu);loadAll();}" +
-            "async function saveProf(){const f=users.find(x=>x.u===cu);if(!f)return;f.displayName=dn.value.trim()||cu;f.badge=bg.value.trim()||'Explorer';f.bio=bi.value.trim();f.color=cl.value;f.updatedAt=Date.now();await fetch('_bluedb/users',{method:'POST',body:JSON.stringify(f)});ep.style.display='none';toast('Profile updated');loadAll();}" +
-            "function renderProf(){lc.style.display=cu?'none':'block';pc.style.display=cu?'block':'none';if(!cu)return;const f=users.find(x=>x.u===cu)||{displayName:cu,badge:'Explorer',bio:'',color:'#3fb950'};pav.style.background=f.color||'#3fb950';pav.textContent=(f.displayName||cu)[0].toUpperCase();ptit.textContent=(f.displayName||cu)+' (@'+cu+')';pbdg.textContent=f.badge||'Explorer';pbio.textContent=f.bio||'';dn.value=f.displayName||cu;bg.value=f.badge||'';bi.value=f.bio||'';cl.value=f.color||'#3fb950';}" +
-            "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}if(!pt.value.trim())return;await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify({id:'p_'+Date.now()+'_'+Math.floor(Math.random()*9999),author:cu,text:pt.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()})});pt.value='';toast('Post published');loadAll();}" +
-            "async function likeP(id){if(!cu){toast('Sign in to like');return;}const p=posts.find(x=>x.id===id);if(!p)return;p.likes=p.likes||[];const i=p.likes.indexOf(cu);i>=0?p.likes.splice(i,1):p.likes.push(cu);p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});loadAll();}" +
-            "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+Date.now(),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});loadAll();}" +
-            "async function delCmt(pid,cid){const p=posts.find(x=>x.id===pid);if(!p||!p.comments)return;p.comments=p.comments.filter(c=>!(c.cid===cid&&c.author===cu));p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});loadAll();}" +
-            "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});toast('Post deleted');loadAll();}" +
-            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div><p style='margin:10px 0;font-size:15px;line-height:1.45;user-select:text'>${esc(p.text)}</p><div style='display:flex;gap:8px'><div class='pill ${lk?'liked':''}' onclick=\"likeP('${p.id}')\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Comment + Enter' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts on the mesh yet.</div>';}" +
-            "async function loadAll(){users=await(await fetch('_bluedb/users')).json();posts=await(await fetch('_bluedb/posts')).json();renderProf();renderFeed();}" +
-            "setInterval(loadAll,4000);loadAll();</script></body></html>";
-
+        // 1. BlueTube Home (index.html) - Capsulated Retro Video Platform
         String tubeHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
-            ".theater{background:#090e18;border:2px solid #2b3852;border-radius:26px;padding:14px;margin-top:10px;box-shadow:0 12px 32px rgba(0,0,0,.65)}" +
+            ".theater{background:#090e18;border:2px solid #2b3852;border-radius:26px;padding:14px;margin-bottom:12px;box-shadow:0 12px 32px rgba(0,0,0,.65)}" +
             "video{width:100%;max-height:360px;border-radius:18px;background:#000}" +
-            ".cap{background:linear-gradient(160deg,#161f32,#0c111c);border:2px solid #2a364e;border-radius:26px;padding:12px;margin-top:14px;box-shadow:0 10px 26px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.08)}" +
-            ".scr{height:175px;border-radius:18px;background-color:#0b101b;background-size:cover;background-position:center;border:1px solid rgba(255,255,255,.14);position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;padding:10px}" +
+            ".cap{background:linear-gradient(160deg,#161f32,#0c111c);border:2px solid #2a364e;border-radius:26px;padding:12px;margin-top:14px;box-shadow:0 10px 26px rgba(0,0,0,.5)}" +
+            ".scr{height:180px;border-radius:18px;background-color:#0b101b;background-size:cover;background-position:center;border:1px solid rgba(255,255,255,.14);position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;padding:10px}" +
             ".crt{position:absolute;inset:0;background:repeating-linear-gradient(0deg,rgba(0,0,0,.22) 0,rgba(0,0,0,.22) 2px,transparent 2px,transparent 5px),radial-gradient(circle,transparent 55%,rgba(0,0,0,.55) 100%);pointer-events:none}" +
-            ".orb{width:48px;height:48px;border-radius:999px;background:rgba(248,81,73,.92);color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;margin:auto;box-shadow:0 0 20px rgba(248,81,73,.7);z-index:2}" +
-            ".bdg{background:rgba(7,11,18,.78);border:1px solid rgba(255,255,255,.15);padding:3px 9px;border-radius:999px;font-size:11px;color:#a5d6ff;font-family:monospace;z-index:2}" +
+            ".orb{width:50px;height:50px;border-radius:999px;background:rgba(248,81,73,.94);color:#fff;display:flex;align-items:center;justify-content:center;font-size:19px;margin:auto;box-shadow:0 0 20px rgba(248,81,73,.75);z-index:2}" +
+            ".bdg{background:rgba(7,11,18,.8);border:1px solid rgba(255,255,255,.15);padding:3px 9px;border-radius:999px;font-size:11px;color:#a5d6ff;font-family:monospace;z-index:2}" +
             "</style></head><body oncontextmenu='return false'>" +
-            "<div class='nav'>" +
-            "<a class='pill' href='index.html'>&larr; Hub</a>" +
-            "<a class='pill g' href='social.html'>BlueGram</a>" +
-            "<div class='pill r' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Catalog synced');ld();})\">Sync Videos</div>" +
+            "<div class='topbar'>" +
+            "<div class='tabs'><a class='pill active-r' href='index.html'>BlueTube</a><a class='pill' href='social.html'>BlueGram</a></div>" +
+            "<div id='syncBadge' class='sync-pill' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Syncing mesh...');ld();})\">Mesh Ready</div>" +
             "</div>" +
             "<div id='th' class='theater' style='display:none'>" +
             "<video id='pl' controls playsinline></video>" +
@@ -877,12 +858,14 @@ public class MeshService extends Service {
             "<p id='nd' style='color:#c9d1d9;font-size:13px;margin:6px 0 0;user-select:text'></p>" +
             "</div>" +
             "<div class='card' style='margin-top:0'>" +
-            "<h3 style='margin:0 0 6px'>Publish to BlueTube</h3>" +
-            "<input id='vt' tabindex='1' placeholder='Video Title' onkeydown=\"if(event.key==='Enter')vd.focus()\">" +
-            "<input id='vd' tabindex='2' placeholder='Description (Optional)'>" +
+            "<div style='display:flex;justify-content:space-between;align-items:center' onclick=\"upBox.style.display=upBox.style.display==='none'?'block':'none'\">" +
+            "<b>+ Upload Video to BlueTube</b><span style='color:#8b949e;font-size:12px'>Tap to expand</span></div>" +
+            "<div id='upBox' style='display:none;margin-top:8px'>" +
+            "<input id='vt' placeholder='Video Title' onkeydown=\"if(event.key==='Enter')vd.focus()\">" +
+            "<input id='vd' placeholder='Description (Optional)'>" +
             "<input type='file' id='vf' accept='video/mp4,video/webm'>" +
             "<div class='pill r' onclick='up()'>Publish Video</div> <span id='st' style='color:#3fb950;font-size:12px;margin-left:8px'></span>" +
-            "</div>" +
+            "</div></div>" +
             "<div id='em' class='card' style='display:none;border-color:#58a6ff'>" +
             "<h4 style='margin:0 0 6px'>Edit Video Details</h4>" +
             "<input id='et' placeholder='Title'>" +
@@ -891,32 +874,70 @@ public class MeshService extends Service {
             "</div>" +
             "<div id='vl'></div>" +
             "<div id='toast' class='toast'></div>" +
-            "<script>" + toastJs +
-            "let cu=localStorage.getItem('bg_u')||'guest',myDom='',vids=[],eid='';" +
+            "<script>" + statusJs +
+            "let cu=localStorage.getItem('bg_u')||'guest',vids=[],eid='',lastJson='';" +
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
             "function fmtSz(b){if(!b)return 'VHS';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
             "function captureThumb(file){return new Promise(res=>{try{const v=document.createElement('video');v.muted=true;v.playsInline=true;v.src=URL.createObjectURL(file);v.onloadeddata=()=>{v.currentTime=Math.min(0.6,(v.duration||1)/3);};v.onseeked=()=>{const c=document.createElement('canvas');c.width=320;c.height=180;c.getContext('2d').drawImage(v,0,0,320,180);const url=c.toDataURL('image/jpeg',0.62);URL.revokeObjectURL(v.src);res(url);};v.onerror=()=>res('');setTimeout(()=>res(''),3500);}catch(e){res('');}});}" +
-            "async function up(){const f=vf.files[0];if(!f){toast('Choose a video first');return;}st.textContent='Capturing frame & uploading...';const thumb=await captureThumb(f);const fn=Date.now()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');await fetch('_upload?folder=media&name='+encodeURIComponent(fn),{method:'POST',body:f});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify({id:'v_'+Date.now()+'_'+Math.floor(Math.random()*9999),fileName:fn,owner:cu,title:vt.value.trim()||f.name,description:vd.value.trim()||'Streamed over Bluetooth Mesh',sizeBytes:f.size,thumb:thumb,hostDomain:myDom,deleted:false,updatedAt:Date.now()})});vt.value='';vd.value='';vf.value='';st.textContent='';toast('Published to BlueTube');ld();}" +
-            "function playV(id){const v=vids.find(x=>x.id===id);if(!v)return;th.style.display='block';pl.src='/surf/'+encodeURIComponent(v.hostDomain)+'/media/'+encodeURIComponent(v.fileName);pl.play();nt.textContent=v.title;nm.textContent='@'+v.owner+' \u2022 '+v.hostDomain+' \u2022 '+fmtSz(v.sizeBytes);nd.textContent=v.description||'';window.scrollTo({top:0,behavior:'smooth'});}" +
+            "async function up(){const f=vf.files[0];if(!f){toast('Choose a video first');return;}st.textContent='Publishing...';const thumb=await captureThumb(f);const fn=Date.now()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');await fetch('_upload?name='+encodeURIComponent(fn),{method:'POST',body:f});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify({id:'v_'+Date.now()+'_'+Math.floor(Math.random()*9999),fileName:fn,owner:cu,title:vt.value.trim()||f.name,description:vd.value.trim()||'Shared on BlueTube Mesh',sizeBytes:f.size,thumb:thumb,deleted:false,updatedAt:Date.now()})});vt.value='';vd.value='';vf.value='';st.textContent='';upBox.style.display='none';toast('Video published & syncing');ld();}" +
+            "function playV(id){const v=vids.find(x=>x.id===id);if(!v)return;th.style.display='block';pl.src='/media/'+encodeURIComponent(v.fileName);pl.play();nt.textContent=v.title;nm.textContent='@'+v.owner+' \u2022 '+fmtSz(v.sizeBytes);nd.textContent=v.description||'';window.scrollTo({top:0,behavior:'smooth'});}" +
             "function openEd(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;eid=id;et.value=v.title;ed.value=v.description||'';em.style.display='block';et.focus();}" +
             "async function saveEd(){const v=vids.find(x=>x.id===eid);if(!v||v.owner!==cu)return;v.title=et.value.trim()||v.fileName;v.description=ed.value.trim();v.updatedAt=Date.now();em.style.display='none';await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video updated');ld();}" +
-            "async function delV(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;v.deleted=true;v.updatedAt=Date.now();if(v.hostDomain===myDom)await fetch('_delete_media',{method:'POST',body:v.fileName});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video deleted');ld();}" +
-            "async function ld(){myDom=(await(await fetch('api/state')).json()).domain;vids=await(await fetch('_bluedb/videos')).json();vl.innerHTML=vids.slice().reverse().filter(v=>!v.deleted).map(v=>`<div class='cap'><div class='scr' style=\"${v.thumb?`background-image:url('${v.thumb}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE RETRO</span><span class='bdg'>${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg'>${esc(v.hostDomain)}</span></div></div><h4 style='margin:10px 0 4px' onclick=\"playV('${v.id}')\">${esc(v.title)}</h4><div style='color:#8b949e;font-size:13px'>${esc(v.description)}</div>${v.owner===cu?`<div style='margin-top:8px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:12px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:12px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`).join('')||'<div class=\"card\" style=\"color:#8b949e\">No videos on BlueTube yet.</div>';}" +
-            "setInterval(ld,4500);ld();</script></body></html>";
+            "async function delV(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;v.deleted=true;v.updatedAt=Date.now();await fetch('_delete_media',{method:'POST',body:v.fileName});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video deleted');ld();}" +
+            "async function ld(){const raw=await(await fetch('_bluedb/videos')).text();if(raw===lastJson)return;lastJson=raw;vids=JSON.parse(raw);vl.innerHTML=vids.slice().reverse().filter(v=>!v.deleted).map(v=>`<div class='cap'><div class='scr' style=\"${v.thumb?`background-image:url('${v.thumb}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE RETRO</span><span class='bdg'>${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg'>INSTANT PLAY</span></div></div><h4 style='margin:10px 0 4px' onclick=\"playV('${v.id}')\">${esc(v.title)}</h4><div style='color:#8b949e;font-size:13px'>${esc(v.description)}</div>${v.owner===cu?`<div style='margin-top:8px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:12px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:12px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`).join('')||'<div class=\"card\" style=\"color:#8b949e\">No videos on BlueTube yet. Tap + Upload Video above!</div>';}" +
+            "setInterval(ld,2500);ld();</script></body></html>";
 
-        String studioHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss + "textarea{font-family:monospace;font-size:12px}</style></head><body oncontextmenu='return false'>" +
-            "<div class='nav'><a class='pill' href='index.html'>&larr; Hub</a></div>" +
-            "<div class='card' style='margin-top:0'><h3 style='margin:0 0 6px'>Deploy Custom .blue App</h3>" +
-            "<input id='fn' value='chatroom.html' placeholder='filename.html'>" +
-            "<textarea id='cd' rows='12'><!DOCTYPE html><html><body style='background:#070b12;color:#fff;font-family:sans-serif;padding:16px'><h3>Mesh Room</h3><input id='m' placeholder='Message + Enter' onkeydown=\"if(event.key==='Enter')send()\"><div id='b'></div><script>async function send(){await fetch('_bluedb/room',{method:'POST',body:JSON.stringify({id:'r_'+Date.now(),m:m.value,updatedAt:Date.now()})});m.value='';ld();}async function ld(){const d=await(await fetch('_bluedb/room')).json();b.innerHTML=d.map(x=>'<div>'+x.m+'</div>').join('');}setInterval(ld,2000);ld();</script></body></html></textarea>" +
-            "<div class='pill p' onclick='pub()'>Deploy to My Node</div> <span id='out' style='font-size:13px;margin-left:8px'></span></div>" +
-            "<script>async function pub(){const n=fn.value.trim()||'app.html';await fetch('_upload?name='+encodeURIComponent(n),{method:'POST',body:cd.value});out.innerHTML='Live: <a style=\"color:#58a6ff\" href=\"'+n+'\">/'+n+'</a>';}</script></body></html>";
+        // 2. BlueGram Social Platform (social.html)
+        String socialHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+            "<style>" + sharedCss +
+            ".av{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:999px;font-weight:800;color:#070b12;margin-right:10px;flex-shrink:0}" +
+            ".cmt{background:rgba(0,0,0,.32);padding:8px 12px;border-radius:14px;margin-top:6px;font-size:13px;display:flex;justify-content:space-between;align-items:center}" +
+            "</style></head><body oncontextmenu='return false'>" +
+            "<div class='topbar'>" +
+            "<div class='tabs'><a class='pill' href='index.html'>BlueTube</a><a class='pill active-g' href='social.html'>BlueGram</a></div>" +
+            "<div id='syncBadge' class='sync-pill' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Syncing mesh...');loadAll();})\">Mesh Ready</div>" +
+            "</div>" +
+            "<div class='card' id='lc' style='margin-top:0'>" +
+            "<h3 style='margin:0 0 6px'>BlueGram Account</h3>" +
+            "<div style='color:#8b949e;font-size:12px;margin-bottom:6px'>Automatically synced across every BlueNet device.</div>" +
+            "<input id='u' placeholder='Username (e.g. sanchu)' onkeydown=\"if(event.key==='Enter')p.focus()\">" +
+            "<input id='p' type='password' placeholder='Passcode (Press Enter)' onkeydown=\"if(event.key==='Enter')auth()\">" +
+            "<div class='pill g' onclick='auth()'>Sign In / Create Account</div>" +
+            "</div>" +
+            "<div class='card' id='pc' style='display:none;margin-top:0'>" +
+            "<div style='display:flex;justify-content:space-between;align-items:center'>" +
+            "<div style='display:flex;align-items:center'><div id='pav' class='av'>U</div><div><b id='ptit'></b> <span id='pbdg' style='font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(88,166,255,.18);color:#58a6ff'></span><div id='pbio' style='color:#8b949e;font-size:12px;margin-top:2px'></div></div></div>" +
+            "<div style='display:flex;gap:6px'><div class='pill' onclick=\"ep.style.display=ep.style.display==='none'?'block':'none'\">Edit</div><div class='pill r' onclick='logout()'>Out</div></div>" +
+            "</div>" +
+            "<div id='ep' style='display:none;margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08)'>" +
+            "<input id='dn' placeholder='Display Name'>" +
+            "<input id='bg' placeholder='Status Badge'>" +
+            "<input id='bi' placeholder='Bio'>" +
+            "<select id='cl'><option value='#3fb950'>Emerald Green</option><option value='#58a6ff'>Cyber Blue</option><option value='#ff7b72'>Coral Red</option><option value='#d2a8ff'>Neon Purple</option><option value='#f0883e'>Retro Amber</option></select>" +
+            "<div class='pill g' onclick='saveProf()'>Save Profile</div>" +
+            "</div></div>" +
+            "<div class='card'><textarea id='pt' rows='3' placeholder='Write a post...'></textarea>" +
+            "<div class='pill g' onclick='pub()'>Publish Post</div></div>" +
+            "<div id='fd'></div>" +
+            "<div id='toast' class='toast'></div>" +
+            "<script>" + statusJs +
+            "let cu=localStorage.getItem('bg_u')||'',users=[],posts=[],lastSnap='';" +
+            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
+            "function logout(){cu='';localStorage.removeItem('bg_u');renderProf();renderFeed();toast('Signed out');}" +
+            "async function auth(){const uv=u.value.trim().toLowerCase(),pv=p.value.trim();if(!uv||!pv){toast('Enter username & passcode');return;}users=await(await fetch('_bluedb/users')).json();const f=users.find(x=>x.u===uv);if(f&&f.p!==pv){toast('Wrong passcode for @'+uv);return;}if(!f)await fetch('_bluedb/users',{method:'POST',body:JSON.stringify({u:uv,p:pv,displayName:uv,badge:'Member',bio:'BlueNet Mesh User',color:'#3fb950',updatedAt:Date.now()})});cu=uv;localStorage.setItem('bg_u',cu);lastSnap='';toast('Signed in as @'+cu);loadAll();}" +
+            "async function saveProf(){const f=users.find(x=>x.u===cu);if(!f)return;f.displayName=dn.value.trim()||cu;f.badge=bg.value.trim()||'Member';f.bio=bi.value.trim();f.color=cl.value;f.updatedAt=Date.now();await fetch('_bluedb/users',{method:'POST',body:JSON.stringify(f)});ep.style.display='none';lastSnap='';toast('Profile updated');loadAll();}" +
+            "function renderProf(){lc.style.display=cu?'none':'block';pc.style.display=cu?'block':'none';if(!cu)return;const f=users.find(x=>x.u===cu)||{displayName:cu,badge:'Member',bio:'',color:'#3fb950'};pav.style.background=f.color||'#3fb950';pav.textContent=(f.displayName||cu)[0].toUpperCase();ptit.textContent=(f.displayName||cu)+' (@'+cu+')';pbdg.textContent=f.badge||'Member';pbio.textContent=f.bio||'';dn.value=f.displayName||cu;bg.value=f.badge||'';bi.value=f.bio||'';cl.value=f.color||'#3fb950';}" +
+            "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}if(!pt.value.trim())return;await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify({id:'p_'+Date.now()+'_'+Math.floor(Math.random()*9999),author:cu,text:pt.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()})});pt.value='';lastSnap='';toast('Post published');loadAll();}" +
+            "async function likeP(id){if(!cu){toast('Sign in to like');return;}const p=posts.find(x=>x.id===id);if(!p)return;p.likes=p.likes||[];const i=p.likes.indexOf(cu);i>=0?p.likes.splice(i,1):p.likes.push(cu);p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
+            "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+Date.now(),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
+            "async function delCmt(pid,cid){const p=posts.find(x=>x.id===pid);if(!p||!p.comments)return;p.comments=p.comments.filter(c=>!(c.cid===cid&&c.author===cu));p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
+            "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';toast('Post deleted');loadAll();}" +
+            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div><p style='margin:10px 0;font-size:15px;line-height:1.45;user-select:text'>${esc(p.text)}</p><div style='display:flex;gap:8px'><div class='pill ${lk?'liked':''}' onclick=\"likeP('${p.id}')\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Comment + Enter' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet.</div>';}" +
+            "async function loadAll(){const uRaw=await(await fetch('_bluedb/users')).text();const pRaw=await(await fetch('_bluedb/posts')).text();if(uRaw+pRaw===lastSnap)return;lastSnap=uRaw+pRaw;users=JSON.parse(uRaw);posts=JSON.parse(pRaw);renderProf();renderFeed();}" +
+            "setInterval(loadAll,2500);loadAll();</script></body></html>";
 
-        writeTextFile(new File(siteRoot, "index.html"), indexHtml);
+        writeTextFile(new File(siteRoot, "index.html"), tubeHtml);
         writeTextFile(new File(siteRoot, "social.html"), socialHtml);
-        writeTextFile(new File(siteRoot, "bluetube.html"), tubeHtml);
-        writeTextFile(new File(siteRoot, "studio.html"), studioHtml);
     }
 
     private static void writeTextFile(File f, String content) {
