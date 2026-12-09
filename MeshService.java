@@ -48,14 +48,17 @@ public class MeshService extends Service {
 
     static class PeerNode {
         String nodeId;
-        BluetoothDevice device;
-        int stateHash;
-        int l2capPsm;
-        int rssi;
-        long lastSeenMs;
-        long lastAttemptMs;
-        long lastSuccessMs;
-        String lastResult = "Discovered";
+        volatile BluetoothDevice device;
+        volatile int stateHash;
+        volatile int l2capPsm;
+        volatile int rssi;
+        volatile long lastSeenMs;
+        volatile long lastAttemptMs;
+        volatile long lastSuccessMs;
+        volatile long retryAfterMs;
+        volatile int consecutiveFailures;
+        volatile String lastResult = "Discovered";
+        volatile boolean incomingSyncInProgress;
     }
 
     static class Assembly {
@@ -199,6 +202,29 @@ public class MeshService extends Service {
         }
     }
 
+    private static String explainGattDisconnectStatus(int status) {
+        // Android forwards HCI disconnect reason 0x13 as status 19 on many BLE stacks.
+        if (status == 19) return "REMOTE_USER_TERMINATED";
+        if (status == 8) return "CONNECTION_TIMEOUT";
+        if (status == 22) return "LOCAL_HOST_TERMINATED";
+        if (status == 34) return "LMP_RESPONSE_TIMEOUT";
+        return "STATUS_" + status;
+    }
+
+    private long peerRetryDelayMs(int failures) {
+        int exponent = Math.max(0, Math.min(4, failures - 1));
+        return Math.min(30000L, 2000L << exponent);
+    }
+
+    private void markPeerSyncFailure(PeerNode peer, String reason) {
+        if (peer == null) return;
+        long now = System.currentTimeMillis();
+        peer.lastAttemptMs = now;
+        peer.consecutiveFailures = Math.min(10, peer.consecutiveFailures + 1);
+        peer.retryAfterMs = now + peerRetryDelayMs(peer.consecutiveFailures);
+        peer.lastResult = "Failed: " + reason;
+    }
+
     private final BroadcastReceiver btStateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -289,12 +315,13 @@ public class MeshService extends Service {
                     boolean shouldInitiate = false;
 
                     for (PeerNode p : peers.values()) {
+                        if (p.incomingSyncInProgress || now < p.retryAfterMs) continue;
                         boolean peerDiffers = (p.stateHash != myHash) || missingLocal;
                         if (!peerDiffers) continue;
-                        // Ensure peer beacon is fresh so we never dial a rotated RPA or stale PSM
+                        // Ensure peer beacon is fresh so we never dial a rotated RPA or stale PSM.
                         if ((now - p.lastSeenMs) > 7000L) continue;
 
-                        // Lower nodeId is Primary Initiator (800ms); higher nodeId stays in Server mode for 14s to avoid dual-master collision
+                        // Lower nodeId is Primary Initiator (800ms); higher nodeId waits 14s.
                         boolean iAmPrimaryInitiator = nodeId.compareTo(p.nodeId) < 0;
                         long waitMs = iAmPrimaryInitiator ? 800L : 14000L;
                         if ((now - p.lastAttemptMs) > waitMs) {
@@ -537,6 +564,8 @@ public class MeshService extends Service {
                 public void onConnectionStateChange(BluetoothDevice device, int status, int newState) {
                     if (newState == BluetoothProfile.STATE_CONNECTED) {
                         logEvent("GATT_SRV", "Incoming GATT client connected (" + device.getAddress() + ")");
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        logEvent("GATT_SRV", "Incoming GATT client disconnected (" + device.getAddress() + ", status=" + status + ")");
                     }
                 }
 
@@ -633,12 +662,16 @@ public class MeshService extends Service {
                     boolean isNew = !peers.containsKey(originId);
                     PeerNode p = peers.computeIfAbsent(originId, k -> new PeerNode());
                     int prevPsm = p.l2capPsm;
+                    long seenAt = System.currentTimeMillis();
                     p.nodeId = originId;
                     p.device = res.getDevice();
                     p.stateHash = remoteHash;
                     p.l2capPsm = remotePsm;
                     p.rssi = res.getRssi();
-                    p.lastSeenMs = System.currentTimeMillis();
+                    p.lastSeenMs = seenAt;
+                    // Start the role-election timer when this peer is first discovered.
+                    // Without this, lastAttemptMs=0 makes the 14s secondary delay expire immediately.
+                    if (isNew) p.lastAttemptMs = seenAt;
 
                     if (isNew) {
                         logEvent("MESH", "Discovered Peer #" + originId + " (RSSI " + p.rssi + "dBm, PSM=" + remotePsm + ", Hash=" + Integer.toHexString(remoteHash) + ")");
@@ -648,10 +681,11 @@ public class MeshService extends Service {
 
                     int localHash = computeStateFingerprint();
                     boolean needsSync = (remoteHash != localHash) || hasMissingLocalAssets();
-                    if (needsSync && !syncingNow) {
+                    long now = System.currentTimeMillis();
+                    if (needsSync && !syncingNow && !p.incomingSyncInProgress && now >= p.retryAfterMs) {
                         boolean iAmPrimaryInitiator = nodeId.compareTo(originId) < 0;
-                        long cooldown = iAmPrimaryInitiator ? 800L : 14000L;
-                        if ((System.currentTimeMillis() - p.lastAttemptMs) > cooldown) {
+                        long roleDelay = iAmPrimaryInitiator ? 800L : 14000L;
+                        if ((now - p.lastAttemptMs) > roleDelay) {
                             triggerInstantSync(false);
                         }
                     }
@@ -803,6 +837,10 @@ public class MeshService extends Service {
 
     // --- Bidirectional L2CAP Session Server (DB Merge + Pull + Push in Single Connection) ---
     private void handleL2capSession(BluetoothSocket sock) {
+        PeerNode sessionPeer = null;
+        String remoteNodeId = null;
+        boolean sawSyncCommand = false;
+        boolean completed = false;
         try (BluetoothSocket s = sock; IdleSocketGuard guard = new IdleSocketGuard(s, 20000L, "L2CAP_SRV")) {
             DataInputStream dis = new DataInputStream(new BufferedInputStream(s.getInputStream()));
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
@@ -817,7 +855,15 @@ public class MeshService extends Service {
                 }
 
                 if (cmd == 1) { // CMD_SYNC_DB
-                    String remoteNodeId = dis.readUTF();
+                    remoteNodeId = dis.readUTF();
+                    sawSyncCommand = true;
+                    sessionPeer = peers.computeIfAbsent(remoteNodeId, k -> new PeerNode());
+                    sessionPeer.nodeId = remoteNodeId;
+                    try { sessionPeer.device = s.getRemoteDevice(); } catch (Exception ignored) {}
+                    sessionPeer.lastSeenMs = System.currentTimeMillis();
+                    sessionPeer.lastAttemptMs = sessionPeer.lastSeenMs;
+                    sessionPeer.incomingSyncInProgress = true;
+                    sessionPeer.lastResult = "Syncing (Server)";
                     int len = dis.readInt();
                     if (len < 0 || len > 15_000_000) break;
                     byte[] inBytes = new byte[len];
@@ -838,12 +884,8 @@ public class MeshService extends Service {
                     guard.touch();
                     logEvent("L2CAP_SRV", "Merged DB with Peer #" + remoteNodeId + " (" + len + "B rx, " + outBytes.length + "B tx)");
 
-                    PeerNode p = peers.get(remoteNodeId);
-                    if (p != null) {
-                        p.lastSeenMs = System.currentTimeMillis();
-                        p.stateHash = computeStateFingerprint();
-                        p.lastResult = "Synced (Server)";
-                    }
+                    // Final hash/success is recorded only after CMD_END (9), after all asset
+                    // pulls and pushes have completed. Do not mark a partial session as synced.
                 } else if (cmd == 2) { // CMD_GET_FILE
                     String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
                     String name = safeAssetName(dis.readUTF());
@@ -903,16 +945,36 @@ public class MeshService extends Service {
                     dos.flush();
                     guard.touch();
                 } else if (cmd == 9) {
+                    completed = sawSyncCommand;
                     break;
                 } else {
                     break;
                 }
             }
-            lastSyncCompletedMs = System.currentTimeMillis();
-            syncSuccessCount.incrementAndGet();
-            updateBeaconAdvertisement(computeStateFingerprint(), false);
         } catch (Exception e) {
-            logEvent("L2CAP_SRV", "Session ended: " + e.getMessage());
+            logEvent("L2CAP_SRV", "Session ended: " + e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage()));
+        } finally {
+            if (sessionPeer != null) {
+                sessionPeer.incomingSyncInProgress = false;
+                if (completed && sawSyncCommand) {
+                    long now = System.currentTimeMillis();
+                    sessionPeer.lastSeenMs = now;
+                    sessionPeer.lastAttemptMs = now;
+                    sessionPeer.lastSuccessMs = now;
+                    sessionPeer.retryAfterMs = 0L;
+                    sessionPeer.consecutiveFailures = 0;
+                    sessionPeer.stateHash = computeStateFingerprint();
+                    sessionPeer.lastResult = "Synced (Server)";
+                    lastSyncCompletedMs = now;
+                    syncSuccessCount.incrementAndGet();
+                    logEvent("L2CAP_SRV", "Completed sync with Peer #" + remoteNodeId);
+                    updateBeaconAdvertisement(sessionPeer.stateHash, false);
+                } else if (sawSyncCommand) {
+                    syncFailCount.incrementAndGet();
+                    markPeerSyncFailure(sessionPeer, "inbound L2CAP interrupted");
+                    logEvent("L2CAP_SRV", "Incomplete sync with Peer #" + remoteNodeId);
+                }
+            }
         }
     }
 
@@ -929,10 +991,15 @@ public class MeshService extends Service {
         try {
             for (PeerNode p : new ArrayList<>(peers.values())) {
                 long now = System.currentTimeMillis();
-                if (!manualOverride && (now - p.lastSeenMs) > 7000L) {
+                if (p.incomingSyncInProgress) continue;
+                if (!manualOverride && now < p.retryAfterMs) continue;
+                if (!manualOverride && (now - p.lastSeenMs) > 7000L) continue;
+                if (!manualOverride && p.stateHash == computeStateFingerprint() && !hasMissingLocalAssets()) {
+                    p.lastResult = "Synced";
                     continue;
                 }
                 p.lastAttemptMs = now;
+                long successAtStart = p.lastSuccessMs;
                 int targetPsm = p.l2capPsm;
                 BluetoothDevice targetDev = p.device;
 
@@ -943,9 +1010,11 @@ public class MeshService extends Service {
                 if (Build.VERSION.SDK_INT >= 29 && targetPsm > 0) {
                     ok = syncPeerViaL2cap(p, targetDev, targetPsm);
                 }
-                if (!ok) {
+                if (!ok && !p.incomingSyncInProgress) {
                     logEvent("SYNC", "Falling back to GATT for Peer #" + p.nodeId);
                     ok = syncPeerViaGatt(targetDev);
+                } else if (!ok) {
+                    logEvent("SYNC", "GATT fallback skipped; inbound L2CAP session is active for Peer #" + p.nodeId);
                 }
 
                 if (ok) {
@@ -953,13 +1022,25 @@ public class MeshService extends Service {
                     syncSuccessCount.incrementAndGet();
                     int newHash = computeStateFingerprint();
                     p.stateHash = newHash;
-                    p.lastSuccessMs = System.currentTimeMillis();
+                    long successAt = System.currentTimeMillis();
+                    p.lastSuccessMs = successAt;
+                    p.lastAttemptMs = successAt;
+                    p.consecutiveFailures = 0;
+                    p.retryAfterMs = 0L;
                     p.lastResult = "Synced OK";
                     if (lastError.startsWith("L2CAP:") || lastError.startsWith("GATT:")) lastError = "";
                     logEvent("SYNC", "Completed sync with Peer #" + p.nodeId + " • NewHash=" + Integer.toHexString(newHash));
+                } else if (p.lastSuccessMs > successAtStart) {
+                    // An inbound session from this peer completed while our outbound attempt failed.
+                    anySynced = true;
+                    logEvent("SYNC", "Inbound sync completed with Peer #" + p.nodeId + "; ignoring duplicate outbound failure");
+                } else if (p.incomingSyncInProgress) {
+                    logEvent("SYNC", "Inbound sync still active for Peer #" + p.nodeId + "; retry suppressed");
                 } else {
                     syncFailCount.incrementAndGet();
-                    p.lastResult = "Failed: " + lastError;
+                    String failure = lastError.isEmpty() ? "transport error" : lastError;
+                    markPeerSyncFailure(p, failure);
+                    logEvent("SYNC", "Retry for Peer #" + p.nodeId + " deferred for " + peerRetryDelayMs(p.consecutiveFailures) + "ms");
                 }
             }
 
@@ -1088,7 +1169,7 @@ public class MeshService extends Service {
             dos.flush();
             return true;
         } catch (Exception e) {
-            recordError("L2CAP", String.valueOf(e.getMessage()));
+            recordError("L2CAP", e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage()));
             return false;
         }
     }
@@ -1285,6 +1366,7 @@ public class MeshService extends Service {
         final long[] receivedBytes = new long[]{0L};
         final int[] chunkSz = new int[]{18};
         final Semaphore writeAck = new Semaphore(0);
+        final long connectStartedMs = System.currentTimeMillis();
 
         BluetoothGattCallback cb = new BluetoothGattCallback() {
             @Override
@@ -1296,8 +1378,11 @@ public class MeshService extends Service {
                             try { g.requestMtu(512); } catch (SecurityException ignored) {}
                         }, 150, TimeUnit.MILLISECONDS);
                     } else {
+                        long elapsed = System.currentTimeMillis() - connectStartedMs;
                         if (status != BluetoothGatt.GATT_SUCCESS) {
-                            recordError("GATT", "Connect status=" + status);
+                            recordError("GATT", "Connection ended status=" + status + " (" + explainGattDisconnectStatus(status) + "), state=" + newState + ", after=" + elapsed + "ms");
+                        } else {
+                            logEvent("GATT", "Disconnected during setup (state=" + newState + ", after=" + elapsed + "ms)");
                         }
                         if (!future.isDone()) future.complete(new byte[0]);
                         g.close();
