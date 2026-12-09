@@ -3,6 +3,7 @@ package com.bluenet.mesh;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -53,14 +54,26 @@ public class MainActivity extends Activity {
         });
         setContentView(webView);
 
-        startMeshService("START");
-        webView.loadUrl("http://127.0.0.1:8848/");
-        requestRuntimePermissions();
+        if (hasBlePermissions()) {
+            startMeshService();
+        } else {
+            requestRuntimePermissions();
+        }
+        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8848/"), 250);
     }
 
-    private void startMeshService(String action) {
+    private boolean hasBlePermissions() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED;
+        }
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void startMeshService() {
         Intent svc = new Intent(this, MeshService.class);
-        svc.setAction(action);
+        svc.setAction("START_MESH");
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(svc);
         } else {
@@ -84,7 +97,12 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
-        startMeshService("RESTART_BLE");
+        if (hasBlePermissions()) {
+            startMeshService();
+        }
+        if (webView != null) {
+            webView.reload();
+        }
     }
 
     @Override
