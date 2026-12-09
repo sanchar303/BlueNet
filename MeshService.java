@@ -4,13 +4,16 @@ import android.Manifest;
 import android.app.*;
 import android.bluetooth.*;
 import android.bluetooth.le.*;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.ParcelUuid;
 import java.io.*;
 import java.net.*;
 import java.nio.*;
@@ -18,13 +21,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.regex.*;
 import java.util.zip.CRC32;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 public class MeshService extends Service {
     private static final String CHANNEL_ID = "bluenet_mesh_channel";
     private static final int NOTIF_ID = 8848;
-    private static final int COMPANY_ID = 0xFFFF;
     private static final UUID SERVICE_UUID = UUID.fromString("0000cafe-0000-1000-8000-00805f9b34fb");
     private static final UUID REQ_UUID     = UUID.fromString("0000caf1-0000-1000-8000-00805f9b34fb");
     private static final UUID RESP_UUID    = UUID.fromString("0000caf2-0000-1000-8000-00805f9b34fb");
@@ -34,9 +38,10 @@ public class MeshService extends Service {
         BluetoothDevice device;
         int stateHash;
         int l2capPsm;
-        long lastSeen;
-        int lastSyncedHash;
+        long lastSeenMs;
         long lastAttemptMs;
+        long lastSuccessMs;
+        int syncedWithHash;
     }
 
     static class Assembly {
@@ -52,22 +57,57 @@ public class MeshService extends Service {
     private BluetoothGattServer gattServer;
     private BluetoothGattCharacteristic respChar;
     private ScanCallback activeScanCallback;
-    private final AdvertiseCallback advCallback = new AdvertiseCallback() {};
+
+    private final ReentrantLock dbLock = new ReentrantLock();
     private final ReentrantLock syncLock = new ReentrantLock();
+    private final ReentrantLock advLock = new ReentrantLock();
     private final Semaphore notifyAck = new Semaphore(0);
 
-    private final Set<Integer> seenBeacons = Collections.synchronizedSet(new HashSet<>());
     private final Map<String, PeerNode> peers = new ConcurrentHashMap<>();
     private final Map<Integer, Assembly> rxMap = new ConcurrentHashMap<>();
     private final Map<String, Integer> peerMtu = new ConcurrentHashMap<>();
 
     private String nodeId;
     private int myL2capPsm = 0;
+    private int lastAdvertisedHash = 0;
+    private int lastAdvertisedPsm = -1;
+    private volatile boolean isAdvertising = false;
+
     private File siteRoot;
     private volatile boolean httpRunning = false;
     private volatile boolean meshRunning = false;
     private volatile boolean syncingNow = false;
-    private volatile String syncStatus = "Mesh Ready";
+    private volatile String syncStatus = "Starting...";
+    private volatile String lastError = "";
+    private volatile long lastSyncCompletedMs = 0L;
+
+    private final AdvertiseCallback advCallback = new AdvertiseCallback() {
+        @Override
+        public void onStartSuccess(AdvertiseSettings settingsInEffect) {
+            isAdvertising = true;
+        }
+
+        @Override
+        public void onStartFailure(int errorCode) {
+            isAdvertising = false;
+            lastError = "AdvErr:" + errorCode;
+        }
+    };
+
+    private final BroadcastReceiver btStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) {
+                int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                if (state == BluetoothAdapter.STATE_ON) {
+                    startBluetoothMesh();
+                } else if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                    stopBluetoothMesh();
+                    syncStatus = "Bluetooth Off";
+                }
+            }
+        }
+    };
 
     @Override
     public void onCreate() {
@@ -77,44 +117,72 @@ public class MeshService extends Service {
         new File(siteRoot, "social").mkdirs();
         new File(siteRoot, "vault").mkdirs();
         new File(siteRoot, "_db").mkdirs();
+
         initIdentity();
         ensureDefaultSites();
         startLocalHttpServer();
+
+        try {
+            registerReceiver(btStateReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+        } catch (Exception ignored) {}
+
         startBluetoothMesh();
 
-        // Watchdog: auto-starts mesh when Bluetooth is turned ON, and triggers sync if peers differ
+        // Watchdog loop: manages BLE lifecycle, refreshes beacon on state change, triggers anti-collision sync
         new Thread(() -> {
             while (true) {
                 try {
-                    Thread.sleep(3000);
-                    if (!canUseBle()) continue;
+                    Thread.sleep(2000);
+                    long now = System.currentTimeMillis();
+                    rxMap.entrySet().removeIf(e -> (now - e.getValue().updated) > 25000);
+                    peers.entrySet().removeIf(e -> (now - e.getValue().lastSeenMs) > 35000);
+
+                    if (!hasBlePermissions()) {
+                        syncStatus = "Grant BLE Access";
+                        continue;
+                    }
                     BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
                     BluetoothAdapter ad = (bm != null) ? bm.getAdapter() : null;
                     if (ad == null || !ad.isEnabled()) {
-                        meshRunning = false;
-                        syncStatus = "Bluetooth Off";
+                        if (meshRunning) stopBluetoothMesh();
+                        syncStatus = "Turn On Bluetooth";
                         continue;
                     }
                     if (!meshRunning) {
                         startBluetoothMesh();
                         continue;
                     }
-                    long now = System.currentTimeMillis();
-                    rxMap.entrySet().removeIf(e -> (now - e.getValue().updated) > 25000);
-                    peers.entrySet().removeIf(e -> (now - e.getValue().lastSeen) > 40000);
 
                     int myHash = computeDbFingerprint();
-                    boolean needSync = hasMissingLocalAssets();
-                    if (!needSync) {
-                        for (PeerNode p : peers.values()) {
-                            if (p.stateHash != myHash) {
-                                needSync = true;
-                                break;
-                            }
+                    if (!isAdvertising || myHash != lastAdvertisedHash || myL2capPsm != lastAdvertisedPsm) {
+                        updateBeaconAdvertisement(myHash);
+                    }
+
+                    boolean missingLocal = hasMissingLocalAssets();
+                    boolean shouldInitiate = false;
+
+                    for (PeerNode p : peers.values()) {
+                        boolean peerDiffers = (p.stateHash != myHash) || missingLocal;
+                        if (!peerDiffers) continue;
+
+                        boolean iAmInitiator = nodeId.compareTo(p.nodeId) < 0;
+                        long waitMs = iAmInitiator ? 1200L : 4500L;
+                        if ((now - p.lastAttemptMs) > waitMs) {
+                            shouldInitiate = true;
+                            break;
                         }
                     }
-                    if (needSync && !peers.isEmpty()) {
+
+                    if (shouldInitiate && !syncingNow) {
                         triggerInstantSync();
+                    } else if (!syncingNow) {
+                        if (peers.isEmpty()) {
+                            syncStatus = "Scanning Mesh...";
+                        } else if (lastSyncCompletedMs > 0 && !missingLocal) {
+                            syncStatus = "Synced (" + peers.size() + ")";
+                        } else {
+                            syncStatus = peers.size() + " Peer" + (peers.size() > 1 ? "s" : "") + " Ready";
+                        }
                     }
                 } catch (Exception ignored) {}
             }
@@ -123,10 +191,16 @@ public class MeshService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!meshRunning) {
-            startBluetoothMesh();
-        }
+        if (!httpRunning) startLocalHttpServer();
+        if (!meshRunning) startBluetoothMesh();
         return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        try { unregisterReceiver(btStateReceiver); } catch (Exception ignored) {}
+        stopBluetoothMesh();
+        super.onDestroy();
     }
 
     @Override
@@ -134,7 +208,7 @@ public class MeshService extends Service {
         return null;
     }
 
-    private boolean canUseBle() {
+    private boolean hasBlePermissions() {
         if (Build.VERSION.SDK_INT >= 31) {
             return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
                 && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
@@ -143,12 +217,12 @@ public class MeshService extends Service {
         return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void updateNotification(String text) {
+    private void promoteToForeground(String text) {
+        if (!hasBlePermissions()) return;
         try {
-            if (!canUseBle()) return;
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= 26 && nm != null) {
-                NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "BlueNet Auto-Sync", NotificationManager.IMPORTANCE_LOW);
+                NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "BlueNet Offline Mesh", NotificationManager.IMPORTANCE_LOW);
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
             }
@@ -160,7 +234,7 @@ public class MeshService extends Service {
                     ? new Notification.Builder(this, CHANNEL_ID)
                     : new Notification.Builder(this);
 
-            Notification notif = nb.setContentTitle("BlueNet")
+            Notification notif = nb.setContentTitle("BlueNet Mesh")
                     .setContentText(text)
                     .setSmallIcon(R.drawable.favicon)
                     .setContentIntent(pi)
@@ -172,7 +246,9 @@ public class MeshService extends Service {
             } else {
                 startForeground(NOTIF_ID, notif);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            lastError = "FGS:" + e.getClass().getSimpleName();
+        }
     }
 
     private void initIdentity() {
@@ -193,29 +269,68 @@ public class MeshService extends Service {
     }
 
     private int computeDbFingerprint() {
-        CRC32 crc = new CRC32();
-        String[] cols = {"users", "posts", "videos", "files", "tools", "bulletins"};
-        for (String c : cols) {
-            crc.update(readDbRaw(c).getBytes(StandardCharsets.UTF_8));
+        dbLock.lock();
+        try {
+            CRC32 crc = new CRC32();
+            String[] cols = {"users", "posts", "videos", "files", "tools", "bulletins"};
+            for (String c : cols) {
+                crc.update(readDbRaw(c).getBytes(StandardCharsets.UTF_8));
+            }
+            return (int) crc.getValue();
+        } finally {
+            dbLock.unlock();
         }
-        return (int) crc.getValue();
+    }
+
+    private synchronized void stopBluetoothMesh() {
+        meshRunning = false;
+        isAdvertising = false;
+        try {
+            if (scanner != null && activeScanCallback != null && hasBlePermissions()) {
+                scanner.stopScan(activeScanCallback);
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (advertiser != null && hasBlePermissions()) {
+                advertiser.stopAdvertising(advCallback);
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (l2capServer != null) {
+                l2capServer.close();
+                l2capServer = null;
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (gattServer != null && hasBlePermissions()) {
+                gattServer.close();
+                gattServer = null;
+            }
+        } catch (Exception ignored) {}
+        myL2capPsm = 0;
     }
 
     private synchronized void startBluetoothMesh() {
-        if (meshRunning || !canUseBle()) return;
+        if (meshRunning) return;
+        if (!hasBlePermissions()) {
+            syncStatus = "Grant BLE Access";
+            return;
+        }
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm == null) return;
         adapter = bm.getAdapter();
         if (adapter == null || !adapter.isEnabled()) {
-            syncStatus = "Bluetooth Off";
+            syncStatus = "Turn On Bluetooth";
             return;
         }
+
+        promoteToForeground("Offline BLE mesh active • Node " + nodeId);
 
         scanner = adapter.getBluetoothLeScanner();
         advertiser = adapter.getBluetoothLeAdvertiser();
 
         try {
-            // 1. Primary High-Speed BLE L2CAP Credit-Based Channel Server (Android 10+ / API 29+)
+            // 1. High-speed BLE 5.0 L2CAP CoC Server (Android 10+ / API 29+)
             myL2capPsm = 0;
             if (Build.VERSION.SDK_INT >= 29) {
                 try {
@@ -225,19 +340,19 @@ public class MeshService extends Service {
                         while (meshRunning && l2capServer != null) {
                             try {
                                 BluetoothSocket client = l2capServer.accept();
-                                new Thread(() -> handleL2capServerClient(client)).start();
+                                new Thread(() -> handleL2capSession(client)).start();
                             } catch (Exception e) {
                                 if (!meshRunning) break;
-                                try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
                             }
                         }
                     }).start();
-                } catch (Exception ignored) {
+                } catch (Throwable t) {
                     myL2capPsm = 0;
                 }
             }
 
-            // 2. Universal BLE GATT Server Fallback (Android 8/9 & devices with L2CAP disabled)
+            // 2. Universal BLE GATT Server Fallback (Android 8/9 & restricted chipsets)
             gattServer = bm.openGattServer(this, new BluetoothGattServerCallback() {
                 @Override
                 public void onMtuChanged(BluetoothDevice d, int mtu) {
@@ -287,125 +402,116 @@ public class MeshService extends Service {
             svc.addCharacteristic(respChar);
             if (gattServer != null) gattServer.addService(svc);
 
-            // 3. BLE Beacon Scanner
+            // 3. BLE Scanner using standard 128-bit Service UUID (universally supported across all Android HALs)
             activeScanCallback = new ScanCallback() {
                 @Override
                 public void onScanResult(int cbType, ScanResult res) {
                     ScanRecord rec = res.getScanRecord();
                     if (rec == null) return;
-                    byte[] d = rec.getManufacturerSpecificData(COMPANY_ID);
-                    // Magic 'B','N'(2) + beaconId(4) + ttl(1) + stateHash(4) + l2capPsm(2) + originId(6) = 19 bytes
-                    if (d == null || d.length < 19 || d[0] != 0x42 || d[1] != 0x4E) return;
+                    byte[] d = rec.getServiceData(new ParcelUuid(SERVICE_UUID));
+                    // ServiceData layout (14 bytes): 'B','N'(2) + originId(6) + stateHash(4) + l2capPsm(2)
+                    if (d == null || d.length < 14 || d[0] != 0x42 || d[1] != 0x4E) return;
+                    String originId = new String(d, 2, 6, StandardCharsets.UTF_8);
+                    if (originId.equals(nodeId)) return;
+
                     ByteBuffer bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN);
-                    int beaconId = bb.getInt(2);
-                    int remoteHash = bb.getInt(7);
-                    int remotePsm = bb.getShort(11) & 0xFFFF;
-                    String originId = new String(d, 13, 6, StandardCharsets.UTF_8);
+                    int remoteHash = bb.getInt(8);
+                    int remotePsm = bb.getShort(12) & 0xFFFF;
 
-                    if (seenBeacons.add(beaconId) && !originId.equals(nodeId)) {
-                        PeerNode p = peers.computeIfAbsent(originId, k -> new PeerNode());
-                        p.nodeId = originId;
-                        p.device = res.getDevice();
-                        p.stateHash = remoteHash;
-                        p.l2capPsm = remotePsm;
-                        p.lastSeen = System.currentTimeMillis();
+                    PeerNode p = peers.computeIfAbsent(originId, k -> new PeerNode());
+                    p.nodeId = originId;
+                    p.device = res.getDevice();
+                    p.stateHash = remoteHash;
+                    p.l2capPsm = remotePsm;
+                    p.lastSeenMs = System.currentTimeMillis();
 
-                        int localHash = computeDbFingerprint();
-                        if ((remoteHash != localHash || hasMissingLocalAssets())
-                                && (System.currentTimeMillis() - p.lastAttemptMs) > 1500) {
+                    int localHash = computeDbFingerprint();
+                    boolean needsSync = (remoteHash != localHash) || hasMissingLocalAssets();
+                    if (needsSync && !syncingNow) {
+                        boolean iAmInitiator = nodeId.compareTo(originId) < 0;
+                        long cooldown = iAmInitiator ? 1000L : 4500L;
+                        if ((System.currentTimeMillis() - p.lastAttemptMs) > cooldown) {
                             triggerInstantSync();
                         }
                     }
                 }
+
+                @Override
+                public void onScanFailed(int errorCode) {
+                    lastError = "ScanErr:" + errorCode;
+                }
             };
 
-            resumeScan();
             meshRunning = true;
-            syncStatus = "Mesh Live";
-            updateNotification("Auto-sync active");
-        } catch (SecurityException e) {
-            return;
+            updateBeaconAdvertisement(computeDbFingerprint());
+            startBleScan();
+            syncStatus = "Scanning Mesh...";
+        } catch (SecurityException se) {
+            syncStatus = "Grant BLE Access";
         }
-
-        // Fast 1.5s state beacon pulse
-        new Thread(() -> {
-            Random rng = new Random();
-            while (meshRunning) {
-                emitMyBeacon(rng);
-                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
-            }
-        }).start();
     }
 
-    private void handleL2capServerClient(BluetoothSocket sock) {
-        try (BluetoothSocket s = sock;
-             DataInputStream dis = new DataInputStream(new BufferedInputStream(s.getInputStream()));
-             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()))) {
-            byte cmd = dis.readByte();
-            if (cmd == 1) {
-                int len = dis.readInt();
-                if (len < 0 || len > 10_000_000) return;
-                byte[] inBytes = new byte[len];
-                dis.readFully(inBytes);
-                mergeMeshBundle(new String(inBytes, StandardCharsets.UTF_8));
-                byte[] outBytes = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
-                dos.writeInt(outBytes.length);
-                dos.write(outBytes);
-                dos.flush();
-            } else if (cmd == 2) {
-                String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
-                String name = new File(dis.readUTF()).getName();
-                File f = new File(new File(siteRoot, folder), name);
-                if (f.exists() && f.isFile()) {
-                    dos.writeLong(f.length());
-                    try (InputStream fis = new BufferedInputStream(new FileInputStream(f))) {
-                        byte[] buf = new byte[16384];
-                        int n;
-                        while ((n = fis.read(buf)) != -1) dos.write(buf, 0, n);
-                    }
-                } else {
-                    dos.writeLong(-1L);
-                }
-                dos.flush();
-            }
-        } catch (Exception ignored) {}
-    }
+    private void updateBeaconAdvertisement(int stateHash) {
+        if (advertiser == null || !hasBlePermissions()) return;
+        advLock.lock();
+        try {
+            byte[] idBytes = nodeId.getBytes(StandardCharsets.UTF_8);
+            if (idBytes.length < 6) return;
 
-    private void emitMyBeacon(Random rng) {
-        if (advertiser == null || !canUseBle()) return;
-        int beaconId = 100000 + rng.nextInt(99999999);
-        seenBeacons.add(beaconId);
-        byte[] idBytes = nodeId.getBytes(StandardCharsets.UTF_8);
-        if (idBytes.length < 6) return;
+            ByteBuffer buf = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN);
+            buf.put((byte) 0x42)
+               .put((byte) 0x4E)
+               .put(idBytes, 0, 6)
+               .putInt(stateHash)
+               .putShort((short) myL2capPsm);
 
-        ByteBuffer buf = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN);
-        buf.put((byte) 0x42)
-           .put((byte) 0x4E)
-           .putInt(beaconId)
-           .put((byte) 7)
-           .putInt(computeDbFingerprint())
-           .putShort((short) myL2capPsm)
-           .put(idBytes, 0, 6);
-
-        AdvertiseSettings as = new AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-                .setConnectable(true).build();
-        AdvertiseData ad = new AdvertiseData.Builder().addManufacturerData(COMPANY_ID, buf.array()).build();
-        try { advertiser.stopAdvertising(advCallback); } catch (Exception ignored) {}
-        try { advertiser.startAdvertising(as, ad, advCallback); } catch (Exception ignored) {}
-    }
-
-    private void resumeScan() {
-        if (scanner != null && activeScanCallback != null && canUseBle()) {
             try {
-                ScanSettings ss = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
-                ScanFilter sf = new ScanFilter.Builder()
-                        .setManufacturerData(COMPANY_ID, new byte[]{0x42, 0x4E}, new byte[]{(byte) 0xFF, (byte) 0xFF})
-                        .build();
-                scanner.startScan(Collections.singletonList(sf), ss, activeScanCallback);
+                advertiser.stopAdvertising(advCallback);
+                Thread.sleep(80);
             } catch (Exception ignored) {}
+
+            AdvertiseSettings as = new AdvertiseSettings.Builder()
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                    .setConnectable(true)
+                    .build();
+
+            AdvertiseData ad = new AdvertiseData.Builder()
+                    .setIncludeDeviceName(false)
+                    .addServiceUuid(new ParcelUuid(SERVICE_UUID))
+                    .addServiceData(new ParcelUuid(SERVICE_UUID), buf.array())
+                    .build();
+
+            advertiser.startAdvertising(as, ad, advCallback);
+            lastAdvertisedHash = stateHash;
+            lastAdvertisedPsm = myL2capPsm;
+        } catch (Exception e) {
+            lastError = "Adv:" + e.getMessage();
+        } finally {
+            advLock.unlock();
         }
+    }
+
+    private void startBleScan() {
+        if (scanner == null || activeScanCallback == null || !hasBlePermissions()) return;
+        try {
+            ScanSettings ss = new ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build();
+            ScanFilter sf = new ScanFilter.Builder()
+                    .setServiceUuid(new ParcelUuid(SERVICE_UUID))
+                    .build();
+            scanner.startScan(Collections.singletonList(sf), ss, activeScanCallback);
+        } catch (Exception e) {
+            lastError = "ScanStart:" + e.getMessage();
+        }
+    }
+
+    private void pauseBleScan() {
+        if (scanner == null || activeScanCallback == null || !hasBlePermissions()) return;
+        try {
+            scanner.stopScan(activeScanCallback);
+        } catch (Exception ignored) {}
     }
 
     private void triggerInstantSync() {
@@ -413,179 +519,324 @@ public class MeshService extends Service {
         new Thread(this::syncAllPeersNow).start();
     }
 
-    private void syncAllPeersNow() {
-        if (peers.isEmpty() || !canUseBle()) return;
-        if (!syncLock.tryLock()) return;
-        syncingNow = true;
-        boolean anySuccess = false;
-        try {
-            Thread.sleep(60 + new Random().nextInt(240));
-            for (PeerNode p : new ArrayList<>(peers.values())) {
-                p.lastAttemptMs = System.currentTimeMillis();
-                try {
-                    syncStatus = "Syncing...";
-                    byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+    // --- Bidirectional L2CAP Session Server (Handles DB Sync + Pull + Push in One Connection) ---
+    private void handleL2capSession(BluetoothSocket sock) {
+        try (BluetoothSocket s = sock;
+             DataInputStream dis = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()))) {
 
-                    String remoteJson = null;
-                    boolean useL2cap = (Build.VERSION.SDK_INT >= 29 && p.l2capPsm > 0);
-                    if (useL2cap) {
-                        remoteJson = exchangeDbL2cap(p.device, p.l2capPsm, myBundle);
+            while (true) {
+                int cmd;
+                try {
+                    cmd = dis.readByte();
+                } catch (EOFException eof) {
+                    break;
+                }
+
+                if (cmd == 1) { // CMD_SYNC_DB
+                    String remoteNodeId = dis.readUTF();
+                    int len = dis.readInt();
+                    if (len < 0 || len > 15_000_000) break;
+                    byte[] inBytes = new byte[len];
+                    dis.readFully(inBytes);
+
+                    mergeMeshBundle(new String(inBytes, StandardCharsets.UTF_8));
+                    byte[] outBytes = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+                    dos.writeInt(outBytes.length);
+                    dos.write(outBytes);
+
+                    // Tell client which binary files this server needs pushed
+                    List<String> needed = getMissingAssetPaths();
+                    dos.writeInt(needed.size());
+                    for (String relPath : needed) {
+                        dos.writeUTF(relPath);
                     }
-                    if (remoteJson == null) {
-                        useL2cap = false;
-                        byte[] resp = callPeerGatt(p.device, "POST", "/_mesh/sync", myBundle);
-                        if (resp != null && resp.length > 0) {
-                            remoteJson = new String(resp, StandardCharsets.UTF_8);
+                    dos.flush();
+
+                    PeerNode p = peers.get(remoteNodeId);
+                    if (p != null) {
+                        p.lastSeenMs = System.currentTimeMillis();
+                        p.stateHash = computeDbFingerprint();
+                    }
+                } else if (cmd == 2) { // CMD_GET_FILE (Client pulls from Server)
+                    String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
+                    String name = new File(dis.readUTF()).getName();
+                    File f = new File(new File(siteRoot, folder), name);
+                    if (f.exists() && f.isFile() && f.length() > 0) {
+                        dos.writeLong(f.length());
+                        try (InputStream fis = new BufferedInputStream(new FileInputStream(f))) {
+                            byte[] buf = new byte[32768];
+                            int n;
+                            while ((n = fis.read(buf)) != -1) dos.write(buf, 0, n);
+                        }
+                    } else {
+                        dos.writeLong(-1L);
+                    }
+                    dos.flush();
+                } else if (cmd == 3) { // CMD_PUT_FILE (Client pushes missing file to Server)
+                    String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
+                    String name = new File(dis.readUTF()).getName();
+                    long totalLen = dis.readLong();
+                    if (totalLen <= 0 || totalLen > 300_000_000L) break;
+
+                    File dir = new File(siteRoot, folder);
+                    dir.mkdirs();
+                    File dest = new File(dir, name);
+                    File tmp = new File(dir, name + ".part");
+                    try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                        byte[] buf = new byte[32768];
+                        long rem = totalLen;
+                        while (rem > 0) {
+                            int r = dis.read(buf, 0, (int) Math.min(buf.length, rem));
+                            if (r <= 0) break;
+                            fos.write(buf, 0, r);
+                            rem -= r;
                         }
                     }
-
-                    if (remoteJson != null && remoteJson.startsWith("{")) {
-                        mergeMeshBundle(remoteJson);
-                        int mergedHash = computeDbFingerprint();
-                        p.lastSyncedHash = mergedHash;
-                        p.stateHash = mergedHash;
-                        anySuccess = true;
-
-                        // Pass 1: Thumbnails & post images first
-                        syncMissingKeyFiles(p, useL2cap, "videos", "thumbName", "media");
-                        syncMissingKeyFiles(p, useL2cap, "posts", "imageName", "social");
-
-                        // Pass 2: Full video files & shared vault files
-                        syncMissingKeyFiles(p, useL2cap, "videos", "fileName", "media");
-                        syncMissingKeyFiles(p, useL2cap, "files", "fileName", "vault");
+                    if (tmp.length() == totalLen) {
+                        if (dest.exists()) dest.delete();
+                        tmp.renameTo(dest);
+                        dos.writeBoolean(true);
+                    } else {
+                        tmp.delete();
+                        dos.writeBoolean(false);
                     }
-                } catch (Exception ignored) {}
+                    dos.flush();
+                } else if (cmd == 9) { // CMD_BYE
+                    break;
+                } else {
+                    break;
+                }
             }
-            emitMyBeacon(new Random());
-            if (anySuccess) {
-                syncStatus = "Synced";
-                updateNotification("Mesh database & media synced");
+            lastSyncCompletedMs = System.currentTimeMillis();
+            updateBeaconAdvertisement(computeDbFingerprint());
+        } catch (Exception ignored) {}
+    }
+
+    // --- Bidirectional Client Sync Engine ---
+    private void syncAllPeersNow() {
+        if (peers.isEmpty() || !hasBlePermissions()) return;
+        if (!syncLock.tryLock()) return;
+        syncingNow = true;
+        boolean anySynced = false;
+
+        // Pause BLE scanner during active connection so radio bandwidth is 100% dedicated to transfer
+        pauseBleScan();
+
+        try {
+            for (PeerNode p : new ArrayList<>(peers.values())) {
+                p.lastAttemptMs = System.currentTimeMillis();
+                syncStatus = "Syncing...";
+
+                boolean l2capOk = false;
+                if (Build.VERSION.SDK_INT >= 29 && p.l2capPsm > 0) {
+                    l2capOk = syncPeerViaL2cap(p);
+                }
+                if (!l2capOk) {
+                    l2capOk = syncPeerViaGatt(p);
+                }
+
+                if (l2capOk) {
+                    anySynced = true;
+                    int newHash = computeDbFingerprint();
+                    p.stateHash = newHash;
+                    p.syncedWithHash = newHash;
+                    p.lastSuccessMs = System.currentTimeMillis();
+                }
+            }
+
+            int finalHash = computeDbFingerprint();
+            updateBeaconAdvertisement(finalHash);
+
+            if (anySynced) {
+                lastSyncCompletedMs = System.currentTimeMillis();
+                syncStatus = "Synced (" + peers.size() + ")";
+                promoteToForeground("Synced with " + peers.size() + " nearby device(s)");
             } else {
-                syncStatus = "Mesh Live";
+                syncStatus = peers.isEmpty() ? "Scanning Mesh..." : "Retrying Sync...";
             }
-        } catch (Exception ignored) {
-            syncStatus = "Mesh Live";
+        } catch (Exception e) {
+            lastError = "Sync:" + e.getMessage();
+            syncStatus = "Mesh Ready";
         } finally {
             syncingNow = false;
+            if (meshRunning) startBleScan();
             syncLock.unlock();
         }
     }
 
-    private String exchangeDbL2cap(BluetoothDevice dev, int psm, byte[] myBundle) {
-        if (Build.VERSION.SDK_INT < 29 || psm <= 0) return null;
-        try (BluetoothSocket sock = dev.createInsecureL2capChannel(psm)) {
+    private boolean syncPeerViaL2cap(PeerNode p) {
+        if (Build.VERSION.SDK_INT < 29 || p.l2capPsm <= 0) return false;
+        try (BluetoothSocket sock = p.device.createInsecureL2capChannel(p.l2capPsm)) {
             sock.connect();
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
             DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
+
+            // Step 1: Bidirectional CRDT JSON DB Exchange
+            byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
             dos.writeByte(1);
+            dos.writeUTF(nodeId);
             dos.writeInt(myBundle.length);
             dos.write(myBundle);
             dos.flush();
 
             int respLen = dis.readInt();
-            if (respLen <= 0 || respLen > 10_000_000) return null;
+            if (respLen <= 0 || respLen > 15_000_000) return false;
             byte[] resp = new byte[respLen];
             dis.readFully(resp);
-            return new String(resp, StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return null;
-        }
-    }
+            mergeMeshBundle(new String(resp, StandardCharsets.UTF_8));
 
-    private void syncMissingKeyFiles(PeerNode p, boolean useL2cap, String col, String keyField, String folder) {
-        List<String> objs = extractJsonObjects(readDbRaw(col));
-        File dir = new File(siteRoot, folder);
-        dir.mkdirs();
-        for (String o : objs) {
-            boolean deleted = o.contains("\"deleted\":true");
-            String fn = extractJsonString(o, keyField);
-            if (fn.isEmpty()) continue;
-            String safeName = new File(fn).getName();
-            File localFile = new File(dir, safeName);
-            if (deleted) {
-                if (localFile.exists()) localFile.delete();
-                continue;
+            int serverNeededCount = dis.readInt();
+            List<String> serverNeededFiles = new ArrayList<>();
+            for (int i = 0; i < serverNeededCount; i++) {
+                serverNeededFiles.add(dis.readUTF());
             }
-            if (!localFile.exists() || localFile.length() == 0) {
-                syncStatus = (folder.equals("media") && keyField.equals("fileName")) ? "Syncing video..." : "Syncing files...";
-                if (useL2cap && Build.VERSION.SDK_INT >= 29 && p.l2capPsm > 0) {
-                    downloadFileL2cap(p.device, p.l2capPsm, folder, safeName, localFile);
-                } else {
-                    byte[] data = callPeerGatt(p.device, "GET", "/_mesh/file?folder=" + folder + "&name=" + Uri.encode(safeName), new byte[0]);
-                    if (data != null && data.length > 0) {
-                        File tmp = new File(dir, safeName + ".part");
-                        try (FileOutputStream fos = new FileOutputStream(tmp)) { fos.write(data); }
-                        catch (Exception ignored) {}
-                        if (tmp.length() == data.length) {
-                            if (localFile.exists()) localFile.delete();
-                            tmp.renameTo(localFile);
-                        } else {
-                            tmp.delete();
+
+            // Step 2: Pull all missing binary assets from Server (thumbnails/photos first, then videos/vault)
+            List<String> localNeeded = getMissingAssetPaths();
+            for (String relPath : localNeeded) {
+                String[] parts = relPath.split("/", 2);
+                if (parts.length != 2) continue;
+                syncStatus = "Pulling " + parts[1];
+                dos.writeByte(2);
+                dos.writeUTF(parts[0]);
+                dos.writeUTF(parts[1]);
+                dos.flush();
+
+                long totalLen = dis.readLong();
+                if (totalLen > 0 && totalLen <= 300_000_000L) {
+                    File dir = new File(siteRoot, parts[0]);
+                    dir.mkdirs();
+                    File dest = new File(dir, parts[1]);
+                    File tmp = new File(dir, parts[1] + ".part");
+                    try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                        byte[] buf = new byte[32768];
+                        long rem = totalLen;
+                        while (rem > 0) {
+                            int r = dis.read(buf, 0, (int) Math.min(buf.length, rem));
+                            if (r <= 0) break;
+                            fos.write(buf, 0, r);
+                            rem -= r;
                         }
+                    }
+                    if (tmp.length() == totalLen) {
+                        if (dest.exists()) dest.delete();
+                        tmp.renameTo(dest);
+                    } else {
+                        tmp.delete();
                     }
                 }
             }
+
+            // Step 3: Push all binary assets Server is missing directly over the same socket
+            for (String relPath : serverNeededFiles) {
+                String[] parts = relPath.split("/", 2);
+                if (parts.length != 2) continue;
+                File src = new File(new File(siteRoot, parts[0]), parts[1]);
+                if (!src.exists() || !src.isFile() || src.length() == 0) continue;
+
+                syncStatus = "Sending " + parts[1];
+                dos.writeByte(3);
+                dos.writeUTF(parts[0]);
+                dos.writeUTF(parts[1]);
+                dos.writeLong(src.length());
+                try (InputStream fis = new BufferedInputStream(new FileInputStream(src))) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = fis.read(buf)) != -1) dos.write(buf, 0, n);
+                }
+                dos.flush();
+                dis.readBoolean();
+            }
+
+            dos.writeByte(9);
+            dos.flush();
+            return true;
+        } catch (Exception e) {
+            lastError = "L2CAP:" + e.getMessage();
+            return false;
         }
     }
 
-    private void downloadFileL2cap(BluetoothDevice dev, int psm, String folder, String name, File dest) {
-        if (Build.VERSION.SDK_INT < 29 || psm <= 0) return;
-        File tmp = new File(dest.getParentFile(), name + ".part");
-        try (BluetoothSocket sock = dev.createInsecureL2capChannel(psm)) {
-            sock.connect();
-            DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
-            DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
-            dos.writeByte(2);
-            dos.writeUTF(folder);
-            dos.writeUTF(name);
-            dos.flush();
+    private boolean syncPeerViaGatt(PeerNode p) {
+        try {
+            byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+            byte[] resp = callPeerGatt(p.device, "POST", "/_mesh/sync", myBundle);
+            if (resp == null || resp.length == 0) return false;
+            String remoteJson = new String(resp, StandardCharsets.UTF_8);
+            if (!remoteJson.startsWith("{")) return false;
 
-            long totalLen = dis.readLong();
-            if (totalLen <= 0 || totalLen > 250_000_000L) return;
-            try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(tmp))) {
-                byte[] buf = new byte[16384];
-                long remaining = totalLen;
-                while (remaining > 0) {
-                    int r = dis.read(buf, 0, (int) Math.min(buf.length, remaining));
-                    if (r <= 0) break;
-                    fos.write(buf, 0, r);
-                    remaining -= r;
+            mergeMeshBundle(remoteJson);
+
+            for (String relPath : getMissingAssetPaths()) {
+                String[] parts = relPath.split("/", 2);
+                if (parts.length != 2) continue;
+                syncStatus = "Syncing " + parts[1];
+                byte[] data = callPeerGatt(p.device, "GET",
+                        "/_mesh/file?folder=" + parts[0] + "&name=" + Uri.encode(parts[1]), new byte[0]);
+                if (data != null && data.length > 0) {
+                    File dir = new File(siteRoot, parts[0]);
+                    dir.mkdirs();
+                    File dest = new File(dir, parts[1]);
+                    File tmp = new File(dir, parts[1] + ".part");
+                    try (FileOutputStream fos = new FileOutputStream(tmp)) { fos.write(data); }
+                    if (tmp.length() == data.length) {
+                        if (dest.exists()) dest.delete();
+                        tmp.renameTo(dest);
+                    } else {
+                        tmp.delete();
+                    }
                 }
             }
-            if (tmp.length() == totalLen) {
-                if (dest.exists()) dest.delete();
-                tmp.renameTo(dest);
-            } else {
-                tmp.delete();
-            }
+            return true;
         } catch (Exception e) {
-            if (tmp.exists()) tmp.delete();
+            lastError = "GATT:" + e.getMessage();
+            return false;
         }
+    }
+
+    private List<String> getMissingAssetPaths() {
+        List<String> missing = new ArrayList<>();
+        dbLock.lock();
+        try {
+            // Priority 1: Thumbnails & social post images (instant visual sync)
+            collectMissingFromCol("videos", "thumbName", "media", missing);
+            collectMissingFromCol("posts", "imageName", "social", missing);
+            // Priority 2: Full videos & vault files
+            collectMissingFromCol("videos", "fileName", "media", missing);
+            collectMissingFromCol("files", "fileName", "vault", missing);
+        } finally {
+            dbLock.unlock();
+        }
+        return missing;
+    }
+
+    private void collectMissingFromCol(String col, String keyField, String folder, List<String> out) {
+        File dir = new File(siteRoot, folder);
+        try {
+            JSONArray arr = new JSONArray(readDbRaw(col));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null || o.optBoolean("deleted", false)) continue;
+                String fn = o.optString(keyField, "");
+                if (fn.isEmpty()) continue;
+                String safeName = new File(fn).getName();
+                File f = new File(dir, safeName);
+                if (!f.exists() || f.length() == 0) {
+                    String path = folder + "/" + safeName;
+                    if (!out.contains(path)) out.add(path);
+                }
+            }
+        } catch (JSONException ignored) {}
     }
 
     private boolean hasMissingLocalAssets() {
-        return hasMissingInCol("videos", "thumbName", "media")
-            || hasMissingInCol("posts", "imageName", "social")
-            || hasMissingInCol("videos", "fileName", "media")
-            || hasMissingInCol("files", "fileName", "vault");
-    }
-
-    private boolean hasMissingInCol(String col, String keyField, String folder) {
-        File dir = new File(siteRoot, folder);
-        for (String o : extractJsonObjects(readDbRaw(col))) {
-            if (o.contains("\"deleted\":true")) continue;
-            String fn = extractJsonString(o, keyField);
-            if (!fn.isEmpty()) {
-                File f = new File(dir, new File(fn).getName());
-                if (!f.exists() || f.length() == 0) return true;
-            }
-        }
-        return false;
+        return !getMissingAssetPaths().isEmpty();
     }
 
     // --- BLE GATT Fallback Engine ---
     private synchronized void handleGattRequest(BluetoothDevice caller, int reqId, byte[] raw) {
-        if (gattServer == null || respChar == null || !canUseBle()) return;
+        if (gattServer == null || respChar == null || !hasBlePermissions()) return;
         int nl1 = -1, nl2 = -1;
         for (int i = 0; i < raw.length; i++) {
             if (raw[i] == (byte) '\n') {
@@ -610,9 +861,15 @@ public class MeshService extends Service {
             int off = i * chunk, len = Math.min(chunk, resp.length - off);
             ByteBuffer pkt = ByteBuffer.allocate(12 + len).order(ByteOrder.LITTLE_ENDIAN);
             pkt.putInt(reqId).putInt(i).putInt(total).put(resp, off, len);
-            respChar.setValue(pkt.array());
+            byte[] packetBytes = pkt.array();
             try {
-                boolean queued = gattServer.notifyCharacteristicChanged(caller, respChar, false);
+                boolean queued;
+                if (Build.VERSION.SDK_INT >= 33) {
+                    queued = (gattServer.notifyCharacteristicChanged(caller, respChar, false, packetBytes) == BluetoothStatusCodes.SUCCESS);
+                } else {
+                    respChar.setValue(packetBytes);
+                    queued = gattServer.notifyCharacteristicChanged(caller, respChar, false);
+                }
                 if (!queued) break;
                 if (!notifyAck.tryAcquire(2, TimeUnit.SECONDS)) break;
             } catch (Exception ignored) { break; }
@@ -628,6 +885,7 @@ public class MeshService extends Service {
         if (path.equals("/_mesh/sync")) {
             if ("POST".equals(method) && body != null && body.length > 0) {
                 mergeMeshBundle(new String(body, StandardCharsets.UTF_8));
+                updateBeaconAdvertisement(computeDbFingerprint());
             }
             return buildMeshBundle().getBytes(StandardCharsets.UTF_8);
         }
@@ -706,8 +964,12 @@ public class MeshService extends Service {
                 try {
                     g.setCharacteristicNotification(cResp, true);
                     BluetoothGattDescriptor d = cResp.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"));
-                    d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                    g.writeDescriptor(d);
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    } else {
+                        d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                        g.writeDescriptor(d);
+                    }
                 } catch (SecurityException ignored) {}
             }
 
@@ -721,7 +983,6 @@ public class MeshService extends Service {
                 new Thread(() -> {
                     try {
                         BluetoothGattCharacteristic cReq = g.getService(SERVICE_UUID).getCharacteristic(REQ_UUID);
-                        cReq.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
                         byte[] hdr = (method + "\n" + path + "\n").getBytes(StandardCharsets.UTF_8);
                         byte[] full = new byte[hdr.length + body.length];
                         System.arraycopy(hdr, 0, full, 0, hdr.length);
@@ -732,9 +993,17 @@ public class MeshService extends Service {
                             int off = i * chunkSz[0], len = Math.min(chunkSz[0], full.length - off);
                             ByteBuffer pkt = ByteBuffer.allocate(12 + len).order(ByteOrder.LITTLE_ENDIAN);
                             pkt.putInt(reqId).putInt(i).putInt(tot).put(full, off, len);
-                            cReq.setValue(pkt.array());
+                            byte[] packetBytes = pkt.array();
                             writeAck.drainPermits();
-                            if (!g.writeCharacteristic(cReq)) break;
+                            boolean ok;
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                ok = (g.writeCharacteristic(cReq, packetBytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS);
+                            } else {
+                                cReq.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                                cReq.setValue(packetBytes);
+                                ok = g.writeCharacteristic(cReq);
+                            }
+                            if (!ok) break;
                             if (!writeAck.tryAcquire(3, TimeUnit.SECONDS)) break;
                         }
                     } catch (Exception ignored) {}
@@ -773,205 +1042,158 @@ public class MeshService extends Service {
         }
     }
 
-    // --- Shared Mesh CRDT Database Engine ---
-    private List<String> extractJsonObjects(String arrJson) {
-        List<String> list = new ArrayList<>();
-        if (arrJson == null) return list;
-        int depth = 0, start = -1;
-        boolean inStr = false;
-        for (int i = 0; i < arrJson.length(); i++) {
-            char c = arrJson.charAt(i);
-            if (c == '"' && (i == 0 || arrJson.charAt(i - 1) != '\\')) inStr = !inStr;
-            if (inStr) continue;
-            if (c == '{') { if (depth == 0) start = i; depth++; }
-            else if (c == '}') {
-                depth--;
-                if (depth == 0 && start >= 0) { list.add(arrJson.substring(start, i + 1)); start = -1; }
-            }
-        }
-        return list;
-    }
-
-    private String extractJsonString(String obj, String key) {
-        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"").matcher(obj);
-        return m.find() ? m.group(1) : "";
-    }
-
-    private long extractJsonLong(String obj, String key) {
-        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(\\d+)").matcher(obj);
-        if (m.find()) {
-            try { return Long.parseLong(m.group(1)); } catch (Exception ignored) {}
-        }
-        return 0L;
-    }
-
-    private String extractTopLevelArray(String bundle, String key) {
-        int idx = bundle.indexOf("\"" + key + "\"");
-        if (idx < 0) return "[]";
-        int br = bundle.indexOf('[', idx);
-        if (br < 0) return "[]";
-        int depth = 0;
-        boolean inStr = false;
-        for (int i = br; i < bundle.length(); i++) {
-            char c = bundle.charAt(i);
-            if (c == '"' && (i == 0 || bundle.charAt(i - 1) != '\\')) inStr = !inStr;
-            if (inStr) continue;
-            if (c == '[') depth++;
-            else if (c == ']') { depth--; if (depth == 0) return bundle.substring(br, i + 1); }
-        }
-        return "[]";
-    }
-
+    // --- Native org.json CRDT Database Engine (Zero Regex Backtracking, Union Merge for Likes & Comments) ---
     private String mergeCollectionJson(String localJson, String incJson, String keyField) {
-        List<String> loc = extractJsonObjects(localJson);
-        List<String> inc = extractJsonObjects(incJson);
-        Map<String, String> map = new LinkedHashMap<>();
-        for (String o : loc) {
-            String k = extractJsonString(o, keyField);
-            if (k.isEmpty()) k = String.valueOf(o.hashCode());
-            map.put(k, o);
-        }
-        for (String o : inc) {
-            String k = extractJsonString(o, keyField);
-            if (k.isEmpty()) k = String.valueOf(o.hashCode());
-            if (!map.containsKey(k)) {
-                map.put(k, o);
-            } else if (extractJsonLong(o, "updatedAt") >= extractJsonLong(map.get(k), "updatedAt")) {
+        try {
+            JSONArray locArr = new JSONArray(localJson);
+            JSONArray incArr = new JSONArray(incJson);
+            Map<String, JSONObject> map = new LinkedHashMap<>();
+
+            for (int i = 0; i < locArr.length(); i++) {
+                JSONObject o = locArr.optJSONObject(i);
+                if (o == null) continue;
+                String k = o.optString(keyField, String.valueOf(i));
                 map.put(k, o);
             }
+
+            for (int i = 0; i < incArr.length(); i++) {
+                JSONObject inc = incArr.optJSONObject(i);
+                if (inc == null) continue;
+                String k = inc.optString(keyField, "inc_" + i);
+                JSONObject existing = map.get(k);
+                if (existing == null) {
+                    map.put(k, inc);
+                } else {
+                    JSONObject merged = mergeRecord(existing, inc);
+                    map.put(k, merged);
+                }
+            }
+
+            JSONArray out = new JSONArray();
+            for (JSONObject obj : map.values()) out.put(obj);
+            return out.toString();
+        } catch (JSONException e) {
+            return localJson;
         }
-        return "[" + String.join(",", map.values()) + "]";
     }
 
-    private synchronized String readDbRaw(String col) {
-        File db = new File(new File(siteRoot, "_db"), col + ".json");
-        if (!db.exists()) return "[]";
+    private JSONObject mergeRecord(JSONObject a, JSONObject b) {
+        long ta = a.optLong("updatedAt", 0L);
+        long tb = b.optLong("updatedAt", 0L);
+        JSONObject winner = (tb >= ta) ? b : a;
+        JSONObject loser  = (tb >= ta) ? a : b;
+
         try {
+            // Union-merge likes array if present
+            if (winner.has("likes") || loser.has("likes")) {
+                LinkedHashSet<String> likes = new LinkedHashSet<>();
+                JSONArray la = loser.optJSONArray("likes");
+                JSONArray wa = winner.optJSONArray("likes");
+                if (la != null) for (int i = 0; i < la.length(); i++) likes.add(la.optString(i));
+                if (wa != null) for (int i = 0; i < wa.length(); i++) likes.add(wa.optString(i));
+                JSONArray mergedLikes = new JSONArray();
+                for (String u : likes) mergedLikes.put(u);
+                winner.put("likes", mergedLikes);
+            }
+
+            // Union-merge comments by cid if present
+            if (winner.has("comments") || loser.has("comments")) {
+                Map<String, JSONObject> cMap = new LinkedHashMap<>();
+                JSONArray ca = loser.optJSONArray("comments");
+                JSONArray cb = winner.optJSONArray("comments");
+                if (ca != null) {
+                    for (int i = 0; i < ca.length(); i++) {
+                        JSONObject c = ca.optJSONObject(i);
+                        if (c != null) cMap.put(c.optString("cid", "c_" + i), c);
+                    }
+                }
+                if (cb != null) {
+                    for (int i = 0; i < cb.length(); i++) {
+                        JSONObject c = cb.optJSONObject(i);
+                        if (c != null) cMap.put(c.optString("cid", "c_" + i), c);
+                    }
+                }
+                JSONArray mergedCmts = new JSONArray();
+                for (JSONObject c : cMap.values()) mergedCmts.put(c);
+                winner.put("comments", mergedCmts);
+            }
+        } catch (JSONException ignored) {}
+        return winner;
+    }
+
+    private String readDbRaw(String col) {
+        dbLock.lock();
+        try {
+            File db = new File(new File(siteRoot, "_db"), col + ".json");
+            if (!db.exists()) return "[]";
             String s = new String(readBytes(new FileInputStream(db)), StandardCharsets.UTF_8).trim();
             return s.startsWith("[") ? s : "[]";
-        } catch (Exception e) { return "[]"; }
+        } catch (Exception e) {
+            return "[]";
+        } finally {
+            dbLock.unlock();
+        }
     }
 
-    private synchronized void writeDbRaw(String col, String json) {
-        File db = new File(new File(siteRoot, "_db"), col + ".json");
-        try (FileOutputStream fos = new FileOutputStream(db)) {
-            fos.write(json.getBytes(StandardCharsets.UTF_8));
-        } catch (IOException ignored) {}
+    private void writeDbRaw(String col, String json) {
+        dbLock.lock();
+        try {
+            File db = new File(new File(siteRoot, "_db"), col + ".json");
+            File tmp = new File(new File(siteRoot, "_db"), col + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(json.getBytes(StandardCharsets.UTF_8));
+            }
+            if (db.exists()) db.delete();
+            tmp.renameTo(db);
+        } catch (IOException ignored) {
+        } finally {
+            dbLock.unlock();
+        }
     }
 
     private String buildMeshBundle() {
-        return "{\"users\":" + readDbRaw("users")
-             + ",\"posts\":" + readDbRaw("posts")
-             + ",\"videos\":" + readDbRaw("videos")
-             + ",\"files\":" + readDbRaw("files")
-             + ",\"tools\":" + readDbRaw("tools")
-             + ",\"bulletins\":" + readDbRaw("bulletins") + "}";
+        dbLock.lock();
+        try {
+            JSONObject root = new JSONObject();
+            root.put("users", new JSONArray(readDbRaw("users")));
+            root.put("posts", new JSONArray(readDbRaw("posts")));
+            root.put("videos", new JSONArray(readDbRaw("videos")));
+            root.put("files", new JSONArray(readDbRaw("files")));
+            root.put("tools", new JSONArray(readDbRaw("tools")));
+            root.put("bulletins", new JSONArray(readDbRaw("bulletins")));
+            return root.toString();
+        } catch (JSONException e) {
+            return "{\"users\":[],\"posts\":[],\"videos\":[],\"files\":[],\"tools\":[],\"bulletins\":[]}";
+        } finally {
+            dbLock.unlock();
+        }
     }
 
     private void mergeMeshBundle(String bundle) {
         if (bundle == null || !bundle.startsWith("{")) return;
-        writeDbRaw("users", mergeCollectionJson(readDbRaw("users"), extractTopLevelArray(bundle, "users"), "u"));
-        writeDbRaw("posts", mergeCollectionJson(readDbRaw("posts"), extractTopLevelArray(bundle, "posts"), "id"));
-        writeDbRaw("videos", mergeCollectionJson(readDbRaw("videos"), extractTopLevelArray(bundle, "videos"), "id"));
-        writeDbRaw("files", mergeCollectionJson(readDbRaw("files"), extractTopLevelArray(bundle, "files"), "id"));
-        writeDbRaw("tools", mergeCollectionJson(readDbRaw("tools"), extractTopLevelArray(bundle, "tools"), "id"));
-        writeDbRaw("bulletins", mergeCollectionJson(readDbRaw("bulletins"), extractTopLevelArray(bundle, "bulletins"), "id"));
-    }
-
-    private synchronized byte[] execLocal(String method, String rawPath, byte[] body, String[] mimeOut) {
+        dbLock.lock();
         try {
-            String path = Uri.decode(rawPath);
-            String query = "";
-            int q = path.indexOf('?');
-            if (q >= 0) { query = path.substring(q + 1); path = path.substring(0, q); }
-            String rel = path.replaceFirst("^/+", "");
-            if (rel.isEmpty()) rel = "index.html";
-
-            if (rel.equals("api/status")) {
-                mimeOut[0] = "application/json";
-                return ("{\"bleActive\":" + meshRunning + ",\"syncing\":" + syncingNow + ",\"status\":\"" + esc(syncStatus) + "\"}").getBytes(StandardCharsets.UTF_8);
-            }
-
-            if (rel.equals("api/ready")) {
-                mimeOut[0] = "application/json";
-                String folder = "media", name = "";
-                for (String kv : query.split("&")) {
-                    if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
-                    if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
+            JSONObject root = new JSONObject(bundle);
+            String[] cols = {"users", "posts", "videos", "files", "tools", "bulletins"};
+            for (String col : cols) {
+                JSONArray inc = root.optJSONArray(col);
+                if (inc != null) {
+                    String key = col.equals("users") ? "u" : "id";
+                    writeDbRaw(col, mergeCollectionJson(readDbRaw(col), inc.toString(), key));
                 }
-                File f = new File(new File(siteRoot, folder), name);
-                boolean ok = !name.isEmpty() && f.exists() && f.isFile() && f.length() > 0;
-                return ("{\"ready\":" + ok + "}").getBytes(StandardCharsets.UTF_8);
             }
-
-            if (rel.equals("api/sync") && "POST".equals(method)) {
-                mimeOut[0] = "application/json";
-                emitMyBeacon(new Random());
-                triggerInstantSync();
-                return "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
-            }
-
-            if (rel.startsWith("_bluedb/")) {
-                mimeOut[0] = "application/json";
-                String col = rel.substring(8).replaceAll("[^a-zA-Z0-9_-]", "");
-                if (col.isEmpty()) col = "default";
-                if ("POST".equals(method)) {
-                    String payload = new String(body, StandardCharsets.UTF_8).trim();
-                    String keyField = col.equals("users") ? "u" : "id";
-                    if (payload.startsWith("[")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), payload, keyField));
-                    else if (payload.startsWith("{")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), "[" + payload + "]", keyField));
-                    emitMyBeacon(new Random());
-                    triggerInstantSync();
-                    return "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
-                }
-                return readDbRaw(col).getBytes(StandardCharsets.UTF_8);
-            }
-
-            if (rel.equals("_delete_file") && "POST".equals(method)) {
-                mimeOut[0] = "application/json";
-                String raw = new String(body, StandardCharsets.UTF_8).trim();
-                String[] parts = raw.split("\\|", 2);
-                String folder = parts.length == 2 ? parts[0].replaceAll("[^a-zA-Z0-9_-]", "") : "media";
-                String fname = new File(parts.length == 2 ? parts[1] : parts[0]).getName();
-                File f = new File(new File(siteRoot, folder), fname);
-                if (f.exists()) f.delete();
-                return "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
-            }
-
-            if (rel.equals("_upload") && "POST".equals(method)) {
-                mimeOut[0] = "application/json";
-                String name = "item_" + System.currentTimeMillis() + ".bin", folder = "media";
-                for (String kv : query.split("&")) {
-                    if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
-                    if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
-                }
-                File dir = new File(siteRoot, folder);
-                dir.mkdirs();
-                try (FileOutputStream fos = new FileOutputStream(new File(dir, name))) { fos.write(body); }
-                return "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
-            }
-
-            File target = new File(siteRoot, rel.replace("..", ""));
-            if (target.exists() && target.isFile()) {
-                mimeOut[0] = rel.endsWith(".mp4") ? "video/mp4"
-                           : rel.endsWith(".webm") ? "video/webm"
-                           : rel.endsWith(".png") ? "image/png"
-                           : (rel.endsWith(".jpg") || rel.endsWith(".jpeg")) ? "image/jpeg"
-                           : rel.endsWith(".pdf") ? "application/pdf"
-                           : rel.endsWith(".json") ? "application/json"
-                           : "text/html; charset=utf-8";
-                return readBytes(new FileInputStream(target));
-            }
-        } catch (Exception ignored) {}
-        mimeOut[0] = "text/html; charset=utf-8";
-        return "<h2>Not found</h2>".getBytes(StandardCharsets.UTF_8);
+        } catch (JSONException ignored) {
+        } finally {
+            dbLock.unlock();
+        }
     }
 
+    // --- Local HTTP Server with Streaming File I/O (Zero OOM) ---
     private void startLocalHttpServer() {
         if (httpRunning) return;
         httpRunning = true;
         new Thread(() -> {
-            try (ServerSocket ss = new ServerSocket(8848, 50, InetAddress.getByName("127.0.0.1"))) {
+            try (ServerSocket ss = new ServerSocket(8848, 64, InetAddress.getByName("127.0.0.1"))) {
                 while (httpRunning) {
                     Socket s = ss.accept();
                     new Thread(() -> handleHttpSocket(s)).start();
@@ -993,14 +1215,46 @@ public class MeshService extends Service {
             if (lines.length == 0 || lines[0].isEmpty()) return;
             String[] reqLine = lines[0].split(" ");
             if (reqLine.length < 2) return;
-            String method = reqLine[0], url = reqLine[1];
+            String method = reqLine[0], rawUrl = reqLine[1];
             String rangeHdr = null;
             for (String h : lines) {
-                String low = h.toLowerCase();
+                String low = h.toLowerCase(Locale.US);
                 if (low.startsWith("content-length:")) cLen = Integer.parseInt(h.split(":")[1].trim());
                 if (low.startsWith("range:")) rangeHdr = h.substring(6).trim();
             }
-            byte[] body = new byte[cLen];
+
+            String decoded = Uri.decode(rawUrl);
+            String query = "";
+            int q = decoded.indexOf('?');
+            if (q >= 0) { query = decoded.substring(q + 1); decoded = decoded.substring(0, q); }
+            String rel = decoded.replaceFirst("^/+", "");
+            if (rel.isEmpty()) rel = "index.html";
+
+            // Direct streaming file upload (handles large MP4/APK/ZIP without holding entire body in RAM)
+            if (rel.equals("_upload") && "POST".equals(method)) {
+                String name = "item_" + System.currentTimeMillis() + ".bin", folder = "media";
+                for (String kv : query.split("&")) {
+                    if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
+                    if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
+                }
+                File dir = new File(siteRoot, folder);
+                dir.mkdirs();
+                File dest = new File(dir, name);
+                try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(dest))) {
+                    byte[] buf = new byte[32768];
+                    int rem = cLen;
+                    while (rem > 0) {
+                        int r = in.read(buf, 0, Math.min(buf.length, rem));
+                        if (r <= 0) break;
+                        fos.write(buf, 0, r);
+                        rem -= r;
+                    }
+                }
+                sendJson(out, "{\"ok\":true}");
+                return;
+            }
+
+            byte[] body = new byte[Math.max(0, cLen)];
             int read = 0;
             while (read < cLen) {
                 int r = in.read(body, read, cLen - read);
@@ -1008,38 +1262,151 @@ public class MeshService extends Service {
                 read += r;
             }
 
-            String[] mime = new String[]{"text/html; charset=utf-8"};
-            byte[] resp = execLocal(method, url, body, mime);
-
-            if (rangeHdr != null && rangeHdr.startsWith("bytes=") && resp.length > 0) {
-                String[] parts = rangeHdr.substring(6).split("-");
-                int start = Integer.parseInt(parts[0]);
-                int end = (parts.length > 1 && !parts[1].isEmpty()) ? Integer.parseInt(parts[1]) : resp.length - 1;
-                if (end >= resp.length) end = resp.length - 1;
-                int len = Math.max(0, end - start + 1);
-                String httpHdr = "HTTP/1.1 206 Partial Content\r\n" +
-                        "Content-Type: " + mime[0] + "\r\n" +
-                        "Accept-Ranges: bytes\r\n" +
-                        "Content-Range: bytes " + start + "-" + end + "/" + resp.length + "\r\n" +
-                        "Content-Length: " + len + "\r\nConnection: close\r\n\r\n";
-                out.write(httpHdr.getBytes(StandardCharsets.UTF_8));
-                out.write(resp, start, len);
-            } else {
-                String httpHdr = "HTTP/1.1 200 OK\r\n" +
-                        "Content-Type: " + mime[0] + "\r\n" +
-                        "Accept-Ranges: bytes\r\n" +
-                        "Content-Length: " + resp.length + "\r\nConnection: close\r\n\r\n";
-                out.write(httpHdr.getBytes(StandardCharsets.UTF_8));
-                out.write(resp);
+            if (rel.equals("api/status")) {
+                BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+                BluetoothAdapter ad = (bm != null) ? bm.getAdapter() : null;
+                boolean btOn = (ad != null && ad.isEnabled());
+                boolean permsOk = hasBlePermissions();
+                JSONObject st = new JSONObject();
+                st.put("nodeId", nodeId);
+                st.put("btOn", btOn);
+                st.put("permsOk", permsOk);
+                st.put("bleActive", meshRunning);
+                st.put("syncing", syncingNow);
+                st.put("peerCount", peers.size());
+                st.put("psm", myL2capPsm);
+                st.put("status", syncStatus);
+                st.put("err", lastError);
+                sendJson(out, st.toString());
+                return;
             }
+
+            if (rel.equals("api/ready")) {
+                String folder = "media", name = "";
+                for (String kv : query.split("&")) {
+                    if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
+                    if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
+                }
+                File f = new File(new File(siteRoot, folder), name);
+                boolean ok = !name.isEmpty() && f.exists() && f.isFile() && f.length() > 0;
+                sendJson(out, "{\"ready\":" + ok + "}");
+                return;
+            }
+
+            if (rel.equals("api/sync") && "POST".equals(method)) {
+                if (!hasBlePermissions()) {
+                    syncStatus = "Grant BLE Access";
+                } else {
+                    startBluetoothMesh();
+                    updateBeaconAdvertisement(computeDbFingerprint());
+                    triggerInstantSync();
+                }
+                sendJson(out, "{\"ok\":true}");
+                return;
+            }
+
+            if (rel.startsWith("_bluedb/")) {
+                String col = rel.substring(8).replaceAll("[^a-zA-Z0-9_-]", "");
+                if (col.isEmpty()) col = "default";
+                if ("POST".equals(method)) {
+                    String payload = new String(body, StandardCharsets.UTF_8).trim();
+                    String keyField = col.equals("users") ? "u" : "id";
+                    dbLock.lock();
+                    try {
+                        if (payload.startsWith("[")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), payload, keyField));
+                        else if (payload.startsWith("{")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), "[" + payload + "]", keyField));
+                    } finally {
+                        dbLock.unlock();
+                    }
+                    updateBeaconAdvertisement(computeDbFingerprint());
+                    triggerInstantSync();
+                    sendJson(out, "{\"ok\":true}");
+                    return;
+                }
+                sendJson(out, readDbRaw(col));
+                return;
+            }
+
+            if (rel.equals("_delete_file") && "POST".equals(method)) {
+                String raw = new String(body, StandardCharsets.UTF_8).trim();
+                String[] parts = raw.split("\\|", 2);
+                String folder = parts.length == 2 ? parts[0].replaceAll("[^a-zA-Z0-9_-]", "") : "media";
+                String fname = new File(parts.length == 2 ? parts[1] : parts[0]).getName();
+                File f = new File(new File(siteRoot, folder), fname);
+                if (f.exists()) f.delete();
+                sendJson(out, "{\"ok\":true}");
+                return;
+            }
+
+            // Stream static HTML or binary media/vault files directly from disk with HTTP 206 Range support
+            File target = new File(siteRoot, rel.replace("..", ""));
+            if (target.exists() && target.isFile()) {
+                String mime = rel.endsWith(".mp4") ? "video/mp4"
+                            : rel.endsWith(".webm") ? "video/webm"
+                            : rel.endsWith(".png") ? "image/png"
+                            : (rel.endsWith(".jpg") || rel.endsWith(".jpeg")) ? "image/jpeg"
+                            : rel.endsWith(".pdf") ? "application/pdf"
+                            : rel.endsWith(".json") ? "application/json"
+                            : "text/html; charset=utf-8";
+
+                long fileLen = target.length();
+                if (rangeHdr != null && rangeHdr.startsWith("bytes=") && fileLen > 0) {
+                    String[] parts = rangeHdr.substring(6).split("-");
+                    long start = Long.parseLong(parts[0]);
+                    long end = (parts.length > 1 && !parts[1].isEmpty()) ? Long.parseLong(parts[1]) : fileLen - 1;
+                    if (end >= fileLen) end = fileLen - 1;
+                    long len = Math.max(0L, end - start + 1L);
+
+                    String httpHdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: " + mime + "\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Content-Range: bytes " + start + "-" + end + "/" + fileLen + "\r\n" +
+                            "Content-Length: " + len + "\r\nConnection: close\r\n\r\n";
+                    out.write(httpHdr.getBytes(StandardCharsets.UTF_8));
+                    streamFileSlice(target, start, len, out);
+                } else {
+                    String httpHdr = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: " + mime + "\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Content-Length: " + fileLen + "\r\nConnection: close\r\n\r\n";
+                    out.write(httpHdr.getBytes(StandardCharsets.UTF_8));
+                    streamFileSlice(target, 0L, fileLen, out);
+                }
+                return;
+            }
+
+            byte[] nf = "<h2>Not found</h2>".getBytes(StandardCharsets.UTF_8);
+            out.write(("HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + nf.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            out.write(nf);
         } catch (Exception ignored) {}
+    }
+
+    private static void sendJson(OutputStream out, String json) throws IOException {
+        byte[] b = json.getBytes(StandardCharsets.UTF_8);
+        String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " + b.length + "\r\nConnection: close\r\n\r\n";
+        out.write(hdr.getBytes(StandardCharsets.UTF_8));
+        out.write(b);
+    }
+
+    private static void streamFileSlice(File file, long offset, long length, OutputStream out) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            raf.seek(offset);
+            byte[] buf = new byte[32768];
+            long remaining = length;
+            while (remaining > 0) {
+                int r = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (r <= 0) break;
+                out.write(buf, 0, r);
+                remaining -= r;
+            }
+        }
     }
 
     private void ensureDefaultSites() {
         String sharedCss =
             "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}" +
             "body{margin:0;min-height:100dvh;font-family:system-ui,-apple-system,sans-serif;background:radial-gradient(circle at 12% 0%,#142342 0%,#070b14 50%,#05080f 100%);color:#edf2f7;padding:0 14px 36px;user-select:none}" +
-            ".hdr{position:sticky;top:0;z-index:50;display:flex;justify-content:space-between;align-items:center;gap:6px;padding:11px 0;background:rgba(5,8,15,0.85);backdrop-filter:blur(14px);border-bottom:1px solid rgba(255,255,255,0.06);margin-bottom:12px}" +
+            ".hdr{position:sticky;top:0;z-index:50;display:flex;justify-content:space-between;align-items:center;gap:6px;padding:11px 0;background:rgba(5,8,15,0.88);backdrop-filter:blur(14px);border-bottom:1px solid rgba(255,255,255,0.06);margin-bottom:12px}" +
             ".tabs{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none}" +
             ".tabs::-webkit-scrollbar{display:none}" +
             ".pill{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:8px 13px;border-radius:999px;background:rgba(56,139,253,0.12);border:1px solid rgba(88,166,255,0.34);color:#79c0ff;font-weight:700;font-size:12px;text-decoration:none;white-space:nowrap;box-shadow:inset 0 1px 0 rgba(255,255,255,0.1);transition:transform .12s ease}" +
@@ -1055,6 +1422,7 @@ public class MeshService extends Service {
             ".sync-pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;padding:6px 11px;border-radius:999px;background:rgba(63,185,80,0.14);border:1px solid rgba(63,185,80,0.4);color:#56d364;white-space:nowrap}" +
             ".dot{width:7px;height:7px;border-radius:999px;background:currentColor}" +
             ".card{background:rgba(17,24,39,0.78);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.09);border-radius:24px;padding:16px;margin-top:12px;box-shadow:0 12px 30px rgba(0,0,0,0.45),inset 0 1px 0 rgba(255,255,255,0.06)}" +
+            ".alert-bar{display:none;justify-content:space-between;align-items:center;gap:10px;background:rgba(248,81,73,0.14);border:1px solid rgba(248,81,73,0.45);border-radius:18px;padding:10px 14px;margin-bottom:12px;font-size:12.5px;color:#ffb4ae}" +
             "input,textarea,select{width:100%;background:#090e19;border:1px solid #28344b;color:#f0f6fc;padding:11px 14px;border-radius:16px;margin:6px 0;font-size:14px;outline:none;font-family:inherit}" +
             "input:focus,textarea:focus{border-color:#58a6ff;box-shadow:0 0 0 3px rgba(88,166,255,0.15)}" +
             ".toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#131c2e;border:1px solid #58a6ff;color:#fff;padding:10px 20px;border-radius:999px;font-size:13px;font-weight:600;z-index:999;display:none;box-shadow:0 10px 28px rgba(0,0,0,0.7)}";
@@ -1068,17 +1436,21 @@ public class MeshService extends Service {
             "<a id='t_tools' class='pill' href='tools.html'>Tools</a>" +
             "</div>" +
             "<div style='display:flex;align-items:center;gap:6px'>" +
-            "<a id='usrBadge' class='pill' style='padding:6px 10px;font-size:11px' href='social.html'>@guest</a>" +
-            "<div id='syncBadge' class='sync-pill' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Syncing mesh...');})\"><span class='dot'></span><span id='syncTxt'>Mesh Live</span></div>" +
-            "</div></div>";
+            "<a id='usrBadge' class='pill' style='padding:6px 10px;font-size:11px' href='social.html'>Sign In</a>" +
+            "<div id='syncBadge' class='sync-pill' onclick='handleSyncTap()'><span class='dot'></span><span id='syncTxt'>Scanning...</span></div>" +
+            "</div></div>" +
+            "<div id='bleBanner' class='alert-bar'><span id='bleMsg'>Bluetooth permissions required for offline mesh.</span><div id='bleFixBtn' class='pill r' style='padding:6px 12px;font-size:11px' onclick='fixBleIssue()'>Enable</div></div>";
 
         String statusJs =
+            "window._lastSt={};" +
             "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',2300);}" +
             "function refreshUsr(){const u=localStorage.getItem('bg_u');const ub=document.getElementById('usrBadge');if(ub)ub.textContent=u?('@'+u):'Sign In';}" +
-            "async function pollStatus(){refreshUsr();try{const s=await(await fetch('/api/status')).json();const b=document.getElementById('syncBadge');document.getElementById('syncTxt').textContent=s.status;const col=s.syncing?'#f0883e':(s.bleActive?'#56d364':'#ff7b72');b.style.color=col;b.style.borderColor=col;}catch(e){}}" +
+            "function fixBleIssue(){const s=window._lastSt||{};if(!s.permsOk&&window.BlueBridge){BlueBridge.requestPermissions();}else if(!s.btOn&&window.BlueBridge){BlueBridge.enableBluetooth();}else{fetch('/api/sync',{method:'POST'});toast('Syncing mesh...');}}" +
+            "function handleSyncTap(){const s=window._lastSt||{};if(!s.permsOk||!s.btOn){fixBleIssue();return;}fetch('/api/sync',{method:'POST'});toast('Node '+s.nodeId+' • Peers: '+s.peerCount+(s.psm?' • L2CAP':' • GATT'));}" +
+            "async function pollStatus(){refreshUsr();try{const s=await(await fetch('/api/status')).json();window._lastSt=s;const b=document.getElementById('syncBadge');document.getElementById('syncTxt').textContent=s.status;const col=s.syncing?'#f0883e':((s.permsOk&&s.btOn&&s.bleActive)?'#56d364':'#ff7b72');b.style.color=col;b.style.borderColor=col;const bn=document.getElementById('bleBanner');if(!s.permsOk){bn.style.display='flex';bleMsg.textContent='Nearby Devices permission needed for offline BLE mesh.';bleFixBtn.textContent='Grant Access';}else if(!s.btOn){bn.style.display='flex';bleMsg.textContent='Bluetooth is OFF. Turn it on to connect with nearby phones.';bleFixBtn.textContent='Turn On';}else{bn.style.display='none';}}catch(e){}}" +
             "setInterval(pollStatus,1200);pollStatus();";
 
-        // 1. BlueTube (index.html) - Proportional 16:9 Cinema Stage & Retro CRT Capsule Grid
+        // 1. BlueTube (index.html)
         String tubeHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
             ".theater{background:linear-gradient(180deg,#0c1322,#070b13);border:1.5px solid #2d3d5c;border-radius:26px;padding:14px;margin-bottom:14px;box-shadow:0 16px 40px rgba(0,0,0,.75)}" +
@@ -1119,8 +1491,8 @@ public class MeshService extends Service {
             "<input id='vSearch' placeholder='Search videos or @creators...' style='margin-top:12px' oninput='renderVids()'>" +
             "<div id='vl' class='vgrid'></div><div id='toast' class='toast'></div>" +
             "<script>t_tube.className='pill active-r';" + statusJs +
-            "let cu=localStorage.getItem('bg_u')||'guest',vids=[],readyMap={},eid='',lastJson='',spds=[1,1.5,2],si=0;" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
+            "let cu=localStorage.getItem('bg_u')||'guest',vids=[],readyMap={},thumbReadyMap={},eid='',lastJson='',spds=[1,1.5,2],si=0;" +
+            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
             "function fmtSz(b){if(!b)return 'VHS';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
             "function fmtDur(s){if(!s||isNaN(s))return '';const m=Math.floor(s/60),sec=Math.floor(s%60);return m+':'+(sec<10?'0':'')+sec;}" +
             "function cycleSpd(){si=(si+1)%spds.length;pl.playbackRate=spds[si];spdBtn.textContent=spds[si]+'x';}" +
@@ -1130,11 +1502,11 @@ public class MeshService extends Service {
             "function openEd(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;eid=id;et.value=v.title;ed.value=v.description||'';em.style.display='block';et.focus();}" +
             "async function saveEd(){const v=vids.find(x=>x.id===eid);if(!v||v.owner!==cu)return;v.title=et.value.trim()||v.fileName;v.description=ed.value.trim();v.updatedAt=Date.now();em.style.display='none';await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video updated');ld();}" +
             "async function delV(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;v.deleted=true;v.updatedAt=Date.now();await fetch('_delete_file',{method:'POST',body:'media|'+v.fileName});if(v.thumbName)await fetch('_delete_file',{method:'POST',body:'media|'+v.thumbName});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video deleted');ld();}" +
-            "function renderVids(){cu=localStorage.getItem('bg_u')||'guest';const q=(vSearch.value||'').toLowerCase().trim();const list=vids.slice().reverse().filter(v=>!v.deleted&&(!q||(v.title+v.description+v.owner).toLowerCase().includes(q)));vl.innerHTML=list.map(v=>{const ok=readyMap[v.fileName];return `<div class='cap'><div><div class='scr' style=\"${v.thumbName?`background-image:url('/media/${encodeURIComponent(v.thumbName)}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE</span><span class='bdg'>${v.duration?v.duration+' \u2022 ':''}${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg' style='color:${ok?'#56d364':'#f0883e'}'>${ok?'PLAY READY':'SYNCING...'}</span></div></div><div class='vtitle' onclick=\"playV('${v.id}')\">${esc(v.title)}</div><div class='vdesc'>${esc(v.description)}</div></div>${v.owner===cu?`<div style='margin-top:10px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:11px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:11px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e;grid-column:1/-1\">No videos yet. Tap + Upload Video to publish!</div>';}" +
-            "async function ld(){const raw=await(await fetch('_bluedb/videos')).text();vids=JSON.parse(raw);let changed=(raw!==lastJson);lastJson=raw;for(const v of vids){if(!v.deleted&&!readyMap[v.fileName]){const r=await(await fetch('/api/ready?folder=media&name='+encodeURIComponent(v.fileName))).json();if(r.ready){readyMap[v.fileName]=true;changed=true;}}}if(changed)renderVids();}" +
+            "function renderVids(){cu=localStorage.getItem('bg_u')||'guest';const q=(vSearch.value||'').toLowerCase().trim();const list=vids.slice().reverse().filter(v=>!v.deleted&&(!q||(v.title+v.description+v.owner).toLowerCase().includes(q)));vl.innerHTML=list.map(v=>{const ok=readyMap[v.fileName];const thOk=v.thumbName&&thumbReadyMap[v.thumbName];return `<div class='cap'><div><div class='scr' style=\"${thOk?`background-image:url('/media/${encodeURIComponent(v.thumbName)}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE</span><span class='bdg'>${v.duration?v.duration+' \u2022 ':''}${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg' style='color:${ok?'#56d364':'#f0883e'}'>${ok?'PLAY READY':'SYNCING...'}</span></div></div><div class='vtitle' onclick=\"playV('${v.id}')\">${esc(v.title)}</div><div class='vdesc'>${esc(v.description)}</div></div>${v.owner===cu?`<div style='margin-top:10px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:11px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:11px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e;grid-column:1/-1\">No videos yet. Tap + Upload Video to publish!</div>';}" +
+            "async function ld(){const raw=await(await fetch('_bluedb/videos')).text();vids=JSON.parse(raw);let changed=(raw!==lastJson);lastJson=raw;for(const v of vids){if(v.deleted)continue;if(!readyMap[v.fileName]){const r=await(await fetch('/api/ready?folder=media&name='+encodeURIComponent(v.fileName))).json();if(r.ready){readyMap[v.fileName]=true;changed=true;}}if(v.thumbName&&!thumbReadyMap[v.thumbName]){const tr=await(await fetch('/api/ready?folder=media&name='+encodeURIComponent(v.thumbName))).json();if(tr.ready){thumbReadyMap[v.thumbName]=true;changed=true;}}}if(changed)renderVids();}" +
             "setInterval(ld,1200);ld();</script></body></html>";
 
-        // 2. BlueGram Social (social.html) - Cross-Device Accounts & Binary Photo Posts
+        // 2. BlueGram Social (social.html)
         String socialHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
             ".av{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:999px;font-weight:800;font-size:16px;color:#05080f;margin-right:10px;flex-shrink:0;box-shadow:0 4px 12px rgba(0,0,0,.4)}" +
@@ -1168,8 +1540,8 @@ public class MeshService extends Service {
             "</div></div>" +
             "<div id='fd'></div><div id='toast' class='toast'></div>" +
             "<script>t_gram.className='pill active-g';" + statusJs +
-            "let cu=localStorage.getItem('bg_u')||'',users=[],posts=[],lastSnap='';" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
+            "let cu=localStorage.getItem('bg_u')||'',users=[],posts=[],imgReadyMap={},lastSnap='';" +
+            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
             "function logout(){cu='';localStorage.removeItem('bg_u');refreshUsr();renderProf();renderFeed();toast('Signed out');}" +
             "function compressImgBlob(file){return new Promise(res=>{if(!file){res(null);return;}const r=new FileReader();r.onload=e=>{const im=new Image();im.onload=()=>{const c=document.createElement('canvas');const max=720;const sc=Math.min(1,max/Math.max(im.width,im.height));c.width=im.width*sc;c.height=im.height*sc;c.getContext('2d').drawImage(im,0,0,c.width,c.height);c.toBlob(b=>res(b),'image/jpeg',0.72);};im.onerror=()=>res(null);im.src=e.target.result;};r.readAsDataURL(file);});}" +
             "async function auth(){const uv=u.value.trim().toLowerCase(),pv=p.value.trim();if(!uv||!pv){toast('Enter username & passcode');return;}users=await(await fetch('_bluedb/users')).json();const f=users.find(x=>x.u===uv);if(f&&f.p!==pv){toast('Wrong passcode for @'+uv);return;}if(!f)await fetch('_bluedb/users',{method:'POST',body:JSON.stringify({u:uv,p:pv,displayName:uv,badge:'Member',bio:'BlueNet Member',color:'#3fb950',updatedAt:Date.now()})});cu=uv;localStorage.setItem('bg_u',cu);refreshUsr();lastSnap='';toast('Signed in as @'+cu);loadAll();}" +
@@ -1177,11 +1549,11 @@ public class MeshService extends Service {
             "function renderProf(){lc.style.display=cu?'none':'block';pc.style.display=cu?'block':'none';if(!cu)return;const f=users.find(x=>x.u===cu)||{displayName:cu,badge:'Member',bio:'',color:'#3fb950'};pav.style.background=f.color||'#3fb950';pav.textContent=(f.displayName||cu)[0].toUpperCase();ptit.textContent=(f.displayName||cu)+' (@'+cu+')';pbdg.textContent=f.badge||'Member';pbio.textContent=f.bio||'';dn.value=f.displayName||cu;bg.value=f.badge||'';bi.value=f.bio||'';cl.value=f.color||'#3fb950';}" +
             "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}if(!pt.value.trim()&&!pimg.files[0])return;const ts=Date.now();let imageName='';if(pimg.files[0]){const blob=await compressImgBlob(pimg.files[0]);if(blob){imageName='img_'+ts+'.jpg';await fetch('_upload?folder=social&name='+encodeURIComponent(imageName),{method:'POST',body:blob});}}await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify({id:'p_'+ts+'_'+Math.floor(Math.random()*9999),author:cu,text:pt.value.trim(),imageName:imageName,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()})});pt.value='';pimg.value='';imgLbl.textContent='';lastSnap='';toast('Published');loadAll();}" +
             "async function likeP(id){if(!cu){toast('Sign in to like');return;}const p=posts.find(x=>x.id===id);if(!p)return;p.likes=p.likes||[];const i=p.likes.indexOf(cu);i>=0?p.likes.splice(i,1):p.likes.push(cu);p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
-            "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+Date.now(),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
+            "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+Date.now()+'_'+Math.floor(Math.random()*999),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
             "async function delCmt(pid,cid){const p=posts.find(x=>x.id===pid);if(!p||!p.comments)return;p.comments=p.comments.filter(c=>!(c.cid===cid&&c.author===cu));p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
             "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();if(p.imageName)await fetch('_delete_file',{method:'POST',body:'social|'+p.imageName});await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';toast('Post deleted');loadAll();}" +
-            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(p.text)}</p>`:''}${p.imageName?`<img class='pimg' src='/social/${encodeURIComponent(p.imageName)}' onerror=\"this.style.display='none'\">`:''}<div style='display:flex;gap:8px;margin-top:10px'><div class='pill ${lk?'liked':''}' onclick=\"likeP('${p.id}')\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Write a comment...' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet. Share the first post!</div>';}" +
-            "async function loadAll(){const uRaw=await(await fetch('_bluedb/users')).text();const pRaw=await(await fetch('_bluedb/posts')).text();if(uRaw+pRaw===lastSnap)return;lastSnap=uRaw+pRaw;users=JSON.parse(uRaw);posts=JSON.parse(pRaw);renderProf();renderFeed();}" +
+            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);const imgOk=p.imageName&&imgReadyMap[p.imageName];return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(p.text)}</p>`:''}${p.imageName?(imgOk?`<img class='pimg' src='/social/${encodeURIComponent(p.imageName)}'>`:`<div style='margin-top:10px;padding:12px;border-radius:16px;background:rgba(255,255,255,.04);color:#f0883e;font-size:12px'>Syncing photo from mesh...</div>`):''}<div style='display:flex;gap:8px;margin-top:10px'><div class='pill ${lk?'liked':''}' onclick=\"likeP('${p.id}')\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Write a comment...' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet. Share the first post!</div>';}" +
+            "async function loadAll(){const uRaw=await(await fetch('_bluedb/users')).text();const pRaw=await(await fetch('_bluedb/posts')).text();let changed=(uRaw+pRaw!==lastSnap);lastSnap=uRaw+pRaw;users=JSON.parse(uRaw);posts=JSON.parse(pRaw);for(const p of posts){if(!p.deleted&&p.imageName&&!imgReadyMap[p.imageName]){const r=await(await fetch('/api/ready?folder=social&name='+encodeURIComponent(p.imageName))).json();if(r.ready){imgReadyMap[p.imageName]=true;changed=true;}}}if(changed){renderProf();renderFeed();}}" +
             "setInterval(loadAll,1200);loadAll();</script></body></html>";
 
         // 3. BlueVault - Files & Information Hub (vault.html)
@@ -1198,15 +1570,15 @@ public class MeshService extends Service {
             "<input id='fSearch' placeholder='Search files or info notes...' style='margin-top:12px' oninput='renderVault()'>" +
             "<div id='fl'></div><div id='toast' class='toast'></div>" +
             "<script>t_vault.className='pill active-b';" + statusJs +
-            "let cu=localStorage.getItem('bg_u')||'guest',items=[],lastV='';" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
+            "let cu=localStorage.getItem('bg_u')||'guest',items=[],fileReadyMap={},lastV='';" +
+            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
             "function fmtSz(b){if(!b)return 'NOTE';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
             "function extTag(n){if(!n||!n.includes('.'))return 'INFO';return n.split('.').pop().toUpperCase().slice(0,5);}" +
             "async function shareItem(){cu=localStorage.getItem('bg_u')||'guest';const f=ff.files[0];if(!f&&!ft.value.trim()&&!fn.value.trim()){toast('Add a file or info note');return;}vst.textContent='Publishing...';let stored='',orig='',mime='',sz=0;if(f){stored=Date.now()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');orig=f.name;mime=f.type||'application/octet-stream';sz=f.size;await fetch('_upload?folder=vault&name='+encodeURIComponent(stored),{method:'POST',body:f});}await fetch('_bluedb/files',{method:'POST',body:JSON.stringify({id:'f_'+Date.now()+'_'+Math.floor(Math.random()*9999),fileName:stored,displayName:orig,mimeType:mime,sizeBytes:sz,title:ft.value.trim()||orig||'Shared Info',note:fn.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()})});ft.value='';fn.value='';ff.value='';vst.textContent='';toast('Published to all devices');ldV();}" +
-            "function saveDl(id){const x=items.find(i=>i.id===id);if(!x||!x.fileName)return;if(window.BlueBridge){toast(BlueBridge.saveToDownloads('vault',x.fileName,x.displayName||x.fileName,x.mimeType));}else{window.open('/vault/'+encodeURIComponent(x.fileName));}}" +
+            "function saveDl(id){const x=items.find(i=>i.id===id);if(!x||!x.fileName)return;if(!fileReadyMap[x.fileName]){toast('File still syncing from mesh...');return;}if(window.BlueBridge){toast(BlueBridge.saveToDownloads('vault',x.fileName,x.displayName||x.fileName,x.mimeType));}else{window.open('/vault/'+encodeURIComponent(x.fileName));}}" +
             "async function delF(id){const x=items.find(i=>i.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();if(x.fileName)await fetch('_delete_file',{method:'POST',body:'vault|'+x.fileName});await fetch('_bluedb/files',{method:'POST',body:JSON.stringify(x)});toast('Deleted');ldV();}" +
-            "function renderVault(){cu=localStorage.getItem('bg_u')||'guest';const q=(fSearch.value||'').toLowerCase().trim();const list=items.slice().reverse().filter(x=>!x.deleted&&(!q||(x.title+x.note+x.displayName+x.owner).toLowerCase().includes(q)));fl.innerHTML=list.map(x=>`<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;gap:8px'><b style='font-size:15px'>${esc(x.title)}</b><span style='font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(88,166,255,.15);color:#79c0ff;font-family:monospace'>${extTag(x.displayName)} &bull; ${fmtSz(x.sizeBytes)}</span></div><div style='color:#8b949e;font-size:12px;margin-top:3px'>Shared by @${esc(x.owner)}</div>${x.note?`<p style='margin:10px 0;font-size:14px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(x.note)}</p>`:''}<div style='display:flex;gap:8px;margin-top:10px;flex-wrap:wrap'>${x.fileName?`<div class='pill g' onclick=\"saveDl('${x.id}')\">Save File (${esc(x.displayName||x.fileName)})</div>`:''}${x.owner===cu?`<div class='pill r' onclick=\"delF('${x.id}')\">Delete</div>`:''}</div></div>`).join('')||'<div class=\"card\" style=\"color:#8b949e\">No files or info shared yet.</div>';}" +
-            "async function ldV(){const raw=await(await fetch('_bluedb/files')).text();if(raw===lastV)return;lastV=raw;items=JSON.parse(raw);renderVault();}" +
+            "function renderVault(){cu=localStorage.getItem('bg_u')||'guest';const q=(fSearch.value||'').toLowerCase().trim();const list=items.slice().reverse().filter(x=>!x.deleted&&(!q||(x.title+x.note+x.displayName+x.owner).toLowerCase().includes(q)));fl.innerHTML=list.map(x=>{const ok=!x.fileName||fileReadyMap[x.fileName];return `<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;gap:8px'><b style='font-size:15px'>${esc(x.title)}</b><span style='font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(88,166,255,.15);color:#79c0ff;font-family:monospace'>${extTag(x.displayName)} &bull; ${fmtSz(x.sizeBytes)}</span></div><div style='color:#8b949e;font-size:12px;margin-top:3px'>Shared by @${esc(x.owner)}</div>${x.note?`<p style='margin:10px 0;font-size:14px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(x.note)}</p>`:''}<div style='display:flex;gap:8px;margin-top:10px;flex-wrap:wrap'>${x.fileName?`<div class='pill ${ok?'g':'r'}' onclick=\"saveDl('${x.id}')\">${ok?('Save File ('+esc(x.displayName||x.fileName)+')'):'Syncing File...'}</div>`:''}${x.owner===cu?`<div class='pill r' onclick=\"delF('${x.id}')\">Delete</div>`:''}</div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No files or info shared yet.</div>';}" +
+            "async function ldV(){const raw=await(await fetch('_bluedb/files')).text();let changed=(raw!==lastV);lastV=raw;items=JSON.parse(raw);for(const x of items){if(!x.deleted&&x.fileName&&!fileReadyMap[x.fileName]){const r=await(await fetch('/api/ready?folder=vault&name='+encodeURIComponent(x.fileName))).json();if(r.ready){fileReadyMap[x.fileName]=true;changed=true;}}}if(changed)renderVault();}" +
             "setInterval(ldV,1200);ldV();</script></body></html>";
 
         // 4. BlueTools - Shared Utilities & Mini-App Studio (tools.html)
@@ -1240,7 +1612,7 @@ public class MeshService extends Service {
             "<div id='tl'></div><div id='toast' class='toast'></div>" +
             "<script>t_tools.className='pill active-p';" + statusJs +
             "let cu=localStorage.getItem('bg_u')||'guest',tools=[],lastB='',lastT='',encMode='b64e';" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
+            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
             "function calc(){const v=parseFloat(cv.value);if(isNaN(v)){cr.textContent='Result: —';return;}const m=cuSel.value;cr.textContent='Result: '+(m==='mb_kb'?(v*1024).toFixed(0)+' KB':m==='gb_mb'?(v*1024).toFixed(0)+' MB':m==='km_mi'?(v*0.621371).toFixed(2)+' mi':((v*9/5)+32).toFixed(1)+' °F');}" +
             "function runEnc(){const v=encIn.value;if(!v){encOut.textContent='Ready';return;}try{if(encMode==='b64e')encOut.textContent=btoa(unescape(encodeURIComponent(v)));else if(encMode==='b64d')encOut.textContent=decodeURIComponent(escape(atob(v.trim())));else encOut.textContent=Array.from(new TextEncoder().encode(v)).map(b=>b.toString(16).padStart(2,'0')).join(' ');}catch(e){encOut.textContent='Invalid input';}}" +
             "async function sendB(){cu=localStorage.getItem('bg_u')||'guest';if(!bm.value.trim())return;await fetch('_bluedb/bulletins',{method:'POST',body:JSON.stringify({id:'b_'+Date.now()+'_'+Math.floor(Math.random()*9999),author:cu,text:bm.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),updatedAt:Date.now()})});bm.value='';toast('Bulletin synced');ldT();}" +
@@ -1264,14 +1636,10 @@ public class MeshService extends Service {
 
     private static byte[] readBytes(InputStream is) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
+        byte[] buf = new byte[8192];
         int n;
         while ((n = is.read(buf)) != -1) b.write(buf, 0, n);
         is.close();
         return b.toByteArray();
-    }
-
-    private static String esc(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ");
     }
 }
