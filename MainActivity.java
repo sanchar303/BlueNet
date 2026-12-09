@@ -2,15 +2,19 @@ package com.bluenet.mesh;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.*;
+import java.io.*;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -36,6 +40,7 @@ public class MainActivity extends Activity {
         ws.setDomStorageEnabled(true);
         ws.setAllowFileAccess(true);
         ws.setMediaPlaybackRequiresUserGesture(false);
+        webView.addJavascriptInterface(new BlueBridge(), "BlueBridge");
 
         webView.setWebViewClient(new WebViewClient());
         webView.setWebChromeClient(new WebChromeClient() {
@@ -60,6 +65,50 @@ public class MainActivity extends Activity {
             requestRuntimePermissions();
         }
         webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8848/"), 250);
+    }
+
+    public class BlueBridge {
+        @JavascriptInterface
+        public String saveToDownloads(String folder, String storedName, String displayName, String mimeType) {
+            try {
+                String safeFolder = folder.replaceAll("[^a-zA-Z0-9_-]", "");
+                String safeStored = new File(storedName).getName();
+                File src = new File(new File(new File(getFilesDir(), "BlueNet_Sites"), safeFolder), safeStored);
+                if (!src.exists() || !src.isFile()) return "File still syncing from mesh";
+
+                String outName = new File(displayName == null || displayName.trim().isEmpty() ? safeStored : displayName).getName();
+                String mime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/octet-stream" : mimeType;
+
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.MediaColumns.DISPLAY_NAME, outName);
+                    cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                    cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BlueNet");
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri == null) return "Could not create download";
+                    try (InputStream in = new FileInputStream(src); OutputStream out = getContentResolver().openOutputStream(uri)) {
+                        copyStream(in, out);
+                    }
+                } else {
+                    File dlDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BlueNet");
+                    dlDir.mkdirs();
+                    File dst = new File(dlDir, outName);
+                    try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+                        copyStream(in, out);
+                    }
+                }
+                return "Saved to Downloads/BlueNet/" + outName;
+            } catch (Exception e) {
+                return "Save failed: " + e.getMessage();
+            }
+        }
+    }
+
+    private static void copyStream(InputStream in, OutputStream out) throws IOException {
+        if (out == null) return;
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
     }
 
     private boolean hasBlePermissions() {
