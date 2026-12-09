@@ -53,13 +53,14 @@ public class MainActivity extends Activity {
         });
         setContentView(webView);
 
-        startMeshService();
+        startMeshService("START");
         webView.loadUrl("http://127.0.0.1:8848/");
         requestRuntimePermissions();
     }
 
-    private void startMeshService() {
+    private void startMeshService(String action) {
         Intent svc = new Intent(this, MeshService.class);
+        svc.setAction(action);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(svc);
         } else {
@@ -83,10 +84,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
-        Intent restart = new Intent(this, MeshService.class);
-        restart.setAction("RESTART_BLE");
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(restart);
-        else startService(restart);
+        startMeshService("RESTART_BLE");
     }
 
     @Override
