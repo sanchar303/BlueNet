@@ -55,6 +55,36 @@ public class MeshService extends Service {
         Map<Integer, byte[]> parts = new ConcurrentHashMap<>();
     }
 
+    private final class IdleSocketGuard implements Closeable {
+        private final BluetoothSocket sock;
+        private final long idleMs;
+        private final String tag;
+        private volatile long lastActivityMs = System.currentTimeMillis();
+        private final ScheduledFuture<?> task;
+
+        IdleSocketGuard(BluetoothSocket sock, long idleMs, String tag) {
+            this.sock = sock;
+            this.idleMs = idleMs;
+            this.tag = tag;
+            long period = Math.max(1000L, idleMs / 3L);
+            this.task = socketWatchdog.scheduleAtFixedRate(() -> {
+                if ((System.currentTimeMillis() - lastActivityMs) > this.idleMs) {
+                    recordError(this.tag, "Socket idle timeout (" + this.idleMs + "ms)");
+                    try { this.sock.close(); } catch (Exception ignored) {}
+                }
+            }, idleMs, period, TimeUnit.MILLISECONDS);
+        }
+
+        void touch() {
+            lastActivityMs = System.currentTimeMillis();
+        }
+
+        @Override
+        public void close() {
+            task.cancel(false);
+        }
+    }
+
     private BluetoothAdapter adapter;
     private BluetoothLeScanner scanner;
     private BluetoothLeAdvertiser advertiser;
@@ -63,6 +93,7 @@ public class MeshService extends Service {
     private BluetoothGattCharacteristic respChar;
     private ScanCallback activeScanCallback;
 
+    private final ScheduledExecutorService socketWatchdog = Executors.newSingleThreadScheduledExecutor();
     private final ReentrantLock dbLock = new ReentrantLock();
     private final ReentrantLock syncLock = new ReentrantLock();
     private final ReentrantLock advLock = new ReentrantLock();
@@ -270,6 +301,7 @@ public class MeshService extends Service {
     public void onDestroy() {
         try { unregisterReceiver(btStateReceiver); } catch (Exception ignored) {}
         stopBluetoothMesh();
+        socketWatchdog.shutdownNow();
         super.onDestroy();
     }
 
@@ -601,7 +633,7 @@ public class MeshService extends Service {
 
             AdvertiseSettings as = new AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+                    .setTxPowerLevel(AdvertiseSettings.TX_POWER_HIGH)
                     .setConnectable(true)
                     .build();
 
@@ -655,8 +687,7 @@ public class MeshService extends Service {
 
     // --- Bidirectional L2CAP Session Server (DB Merge + Pull + Push in Single Connection) ---
     private void handleL2capSession(BluetoothSocket sock) {
-        try (BluetoothSocket s = sock) {
-            s.setSoTimeout(15000);
+        try (BluetoothSocket s = sock; IdleSocketGuard guard = new IdleSocketGuard(s, 15000L, "L2CAP_SRV")) {
             DataInputStream dis = new DataInputStream(new BufferedInputStream(s.getInputStream()));
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
 
@@ -664,6 +695,7 @@ public class MeshService extends Service {
                 int cmd;
                 try {
                     cmd = dis.readByte();
+                    guard.touch();
                 } catch (EOFException eof) {
                     break;
                 }
@@ -674,6 +706,7 @@ public class MeshService extends Service {
                     if (len < 0 || len > 15_000_000) break;
                     byte[] inBytes = new byte[len];
                     dis.readFully(inBytes);
+                    guard.touch();
 
                     mergeMeshBundle(new String(inBytes, StandardCharsets.UTF_8));
                     byte[] outBytes = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
@@ -686,6 +719,7 @@ public class MeshService extends Service {
                         dos.writeUTF(relPath);
                     }
                     dos.flush();
+                    guard.touch();
                     logEvent("L2CAP_SRV", "Merged DB with Peer #" + remoteNodeId + " (" + len + "B rx, " + outBytes.length + "B tx)");
 
                     PeerNode p = peers.get(remoteNodeId);
@@ -697,23 +731,29 @@ public class MeshService extends Service {
                 } else if (cmd == 2) { // CMD_GET_FILE
                     String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
                     String name = new File(dis.readUTF()).getName();
+                    guard.touch();
                     File f = new File(new File(siteRoot, folder), name);
                     if (f.exists() && f.isFile() && f.length() > 0) {
                         dos.writeLong(f.length());
                         try (InputStream fis = new BufferedInputStream(new FileInputStream(f))) {
                             byte[] buf = new byte[32768];
                             int n;
-                            while ((n = fis.read(buf)) != -1) dos.write(buf, 0, n);
+                            while ((n = fis.read(buf)) != -1) {
+                                dos.write(buf, 0, n);
+                                guard.touch();
+                            }
                         }
                         logEvent("L2CAP_SRV", "Sent file " + folder + "/" + name + " (" + f.length() + "B)");
                     } else {
                         dos.writeLong(-1L);
                     }
                     dos.flush();
+                    guard.touch();
                 } else if (cmd == 3) { // CMD_PUT_FILE
                     String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
                     String name = new File(dis.readUTF()).getName();
                     long totalLen = dis.readLong();
+                    guard.touch();
                     if (totalLen <= 0 || totalLen > 300_000_000L) break;
 
                     File dir = new File(siteRoot, folder);
@@ -728,6 +768,7 @@ public class MeshService extends Service {
                             if (r <= 0) break;
                             fos.write(buf, 0, r);
                             rem -= r;
+                            guard.touch();
                         }
                     }
                     if (tmp.length() == totalLen) {
@@ -740,6 +781,7 @@ public class MeshService extends Service {
                         dos.writeBoolean(false);
                     }
                     dos.flush();
+                    guard.touch();
                 } else if (cmd == 9) {
                     break;
                 } else {
@@ -815,9 +857,10 @@ public class MeshService extends Service {
 
     private boolean syncPeerViaL2cap(PeerNode p) {
         if (Build.VERSION.SDK_INT < 29 || p.l2capPsm <= 0) return false;
-        try (BluetoothSocket sock = p.device.createInsecureL2capChannel(p.l2capPsm)) {
+        try (BluetoothSocket sock = p.device.createInsecureL2capChannel(p.l2capPsm);
+             IdleSocketGuard guard = new IdleSocketGuard(sock, 15000L, "L2CAP")) {
             sock.connect();
-            sock.setSoTimeout(15000);
+            guard.touch();
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
             DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
 
@@ -828,11 +871,13 @@ public class MeshService extends Service {
             dos.writeInt(myBundle.length);
             dos.write(myBundle);
             dos.flush();
+            guard.touch();
 
             int respLen = dis.readInt();
             if (respLen <= 0 || respLen > 15_000_000) return false;
             byte[] resp = new byte[respLen];
             dis.readFully(resp);
+            guard.touch();
             mergeMeshBundle(new String(resp, StandardCharsets.UTF_8));
 
             int serverNeededCount = dis.readInt();
@@ -840,6 +885,7 @@ public class MeshService extends Service {
             for (int i = 0; i < serverNeededCount; i++) {
                 serverNeededFiles.add(dis.readUTF());
             }
+            guard.touch();
 
             // Step 2: Pull missing binary assets from Server
             List<String> localNeeded = getMissingAssetPaths();
@@ -851,8 +897,10 @@ public class MeshService extends Service {
                 dos.writeUTF(parts[0]);
                 dos.writeUTF(parts[1]);
                 dos.flush();
+                guard.touch();
 
                 long totalLen = dis.readLong();
+                guard.touch();
                 if (totalLen > 0 && totalLen <= 300_000_000L) {
                     File dir = new File(siteRoot, parts[0]);
                     dir.mkdirs();
@@ -866,6 +914,7 @@ public class MeshService extends Service {
                             if (r <= 0) break;
                             fos.write(buf, 0, r);
                             rem -= r;
+                            guard.touch();
                         }
                     }
                     if (tmp.length() == totalLen) {
@@ -893,12 +942,17 @@ public class MeshService extends Service {
                 try (InputStream fis = new BufferedInputStream(new FileInputStream(src))) {
                     byte[] buf = new byte[32768];
                     int n;
-                    while ((n = fis.read(buf)) != -1) dos.write(buf, 0, n);
+                    while ((n = fis.read(buf)) != -1) {
+                        dos.write(buf, 0, n);
+                        guard.touch();
+                    }
                 }
                 dos.flush();
+                guard.touch();
                 if (dis.readBoolean()) {
                     logEvent("L2CAP_CLI", "Pushed " + relPath + " (" + src.length() + "B)");
                 }
+                guard.touch();
             }
 
             dos.writeByte(9);
