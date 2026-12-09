@@ -26,8 +26,6 @@ public class MeshService extends Service {
     private static final int NOTIF_ID = 8848;
     private static final int COMPANY_ID = 0xFFFF;
     private static final UUID SERVICE_UUID = UUID.fromString("0000cafe-0000-1000-8000-00805f9b34fb");
-    private static final UUID REQ_UUID     = UUID.fromString("0000caf1-0000-1000-8000-00805f9b34fb");
-    private static final UUID RESP_UUID    = UUID.fromString("0000caf2-0000-1000-8000-00805f9b34fb");
 
     static class PeerNode {
         String nodeId;
@@ -35,41 +33,33 @@ public class MeshService extends Service {
         int stateHash;
         long lastSeen;
         int lastSyncedHash;
-    }
-
-    static class Assembly {
-        int total = -1;
-        long updated = System.currentTimeMillis();
-        Map<Integer, byte[]> parts = new ConcurrentHashMap<>();
+        long lastAttemptMs;
     }
 
     private BluetoothAdapter adapter;
     private BluetoothLeScanner scanner;
     private BluetoothLeAdvertiser advertiser;
-    private BluetoothGattServer gattServer;
-    private BluetoothGattCharacteristic respChar;
+    private BluetoothServerSocket rfcommServer;
     private ScanCallback activeScanCallback;
     private final AdvertiseCallback advCallback = new AdvertiseCallback() {};
-    private final Semaphore notifyAck = new Semaphore(0);
-    private final ReentrantLock gattClientLock = new ReentrantLock();
+    private final ReentrantLock syncLock = new ReentrantLock();
 
     private final Set<Integer> seenBeacons = Collections.synchronizedSet(new HashSet<>());
     private final Map<String, PeerNode> peers = new ConcurrentHashMap<>();
-    private final Map<Integer, Assembly> rxMap = new ConcurrentHashMap<>();
-    private final Map<String, Integer> peerMtu = new ConcurrentHashMap<>();
 
     private String nodeId;
     private File siteRoot;
     private volatile boolean httpRunning = false;
-    private volatile boolean bleRunning = false;
+    private volatile boolean meshRunning = false;
     private volatile boolean syncingNow = false;
-    private volatile String syncStatus = "Mesh Ready";
+    private volatile String syncStatus = "Mesh Live";
 
     @Override
     public void onCreate() {
         super.onCreate();
         siteRoot = new File(getFilesDir(), "BlueNet_Sites");
         new File(siteRoot, "media").mkdirs();
+        new File(siteRoot, "social").mkdirs();
         new File(siteRoot, "vault").mkdirs();
         new File(siteRoot, "_db").mkdirs();
         initIdentity();
@@ -80,7 +70,7 @@ public class MeshService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!bleRunning) {
+        if (!meshRunning) {
             startBluetoothMesh();
         }
         return START_STICKY;
@@ -159,12 +149,12 @@ public class MeshService extends Service {
     }
 
     private synchronized void startBluetoothMesh() {
-        if (bleRunning || !canUseBle()) return;
+        if (meshRunning || !canUseBle()) return;
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm == null) return;
         adapter = bm.getAdapter();
         if (adapter == null || !adapter.isEnabled()) {
-            syncStatus = "Turn on Bluetooth";
+            syncStatus = "Bluetooth Off";
             return;
         }
 
@@ -172,54 +162,19 @@ public class MeshService extends Service {
         advertiser = adapter.getBluetoothLeAdvertiser();
 
         try {
-            gattServer = bm.openGattServer(this, new BluetoothGattServerCallback() {
-                @Override
-                public void onMtuChanged(BluetoothDevice d, int mtu) {
-                    peerMtu.put(d.getAddress(), mtu);
-                }
-
-                @Override
-                public void onNotificationSent(BluetoothDevice device, int status) {
-                    notifyAck.release();
-                }
-
-                @Override
-                public void onCharacteristicWriteRequest(BluetoothDevice dev, int reqId, BluetoothGattCharacteristic ch,
-                                                         boolean prep, boolean respNeeded, int off, byte[] val) {
+            // High-speed Bluetooth Classic Insecure RFCOMM server (zero pairing prompt, ~2 Mbps)
+            rfcommServer = adapter.listenUsingInsecureRfcommWithServiceRecord("BlueNetMesh", SERVICE_UUID);
+            new Thread(() -> {
+                while (meshRunning && rfcommServer != null) {
                     try {
-                        if (respNeeded) gattServer.sendResponse(dev, reqId, BluetoothGatt.GATT_SUCCESS, 0, null);
-                    } catch (SecurityException ignored) {}
-                    if (val == null || val.length < 12) return;
-                    ByteBuffer b = ByteBuffer.wrap(val).order(ByteOrder.LITTLE_ENDIAN);
-                    int id = b.getInt(0), idx = b.getInt(4), total = b.getInt(8);
-                    Assembly a = rxMap.computeIfAbsent(id, k -> new Assembly());
-                    a.total = total;
-                    a.updated = System.currentTimeMillis();
-                    a.parts.put(idx, Arrays.copyOfRange(val, 12, val.length));
-                    if (a.total > 0 && a.parts.size() >= a.total) {
-                        rxMap.remove(id);
-                        ByteArrayOutputStream full = new ByteArrayOutputStream();
-                        for (int i = 0; i < a.total; i++) {
-                            byte[] part = a.parts.get(i);
-                            if (part != null) full.write(part, 0, part.length);
-                        }
-                        new Thread(() -> handleGattRequest(dev, id, full.toByteArray())).start();
+                        BluetoothSocket client = rfcommServer.accept();
+                        new Thread(() -> handleRfcommServerClient(client)).start();
+                    } catch (Exception e) {
+                        if (!meshRunning) break;
+                        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
                     }
                 }
-            });
-
-            BluetoothGattService svc = new BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY);
-            BluetoothGattCharacteristic reqCh = new BluetoothGattCharacteristic(REQ_UUID,
-                    BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-                    BluetoothGattCharacteristic.PERMISSION_WRITE);
-            respChar = new BluetoothGattCharacteristic(RESP_UUID,
-                    BluetoothGattCharacteristic.PROPERTY_READ | BluetoothGattCharacteristic.PROPERTY_INDICATE | BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-                    BluetoothGattCharacteristic.PERMISSION_READ);
-            respChar.addDescriptor(new BluetoothGattDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"),
-                    BluetoothGattDescriptor.PERMISSION_WRITE | BluetoothGattDescriptor.PERMISSION_READ));
-            svc.addCharacteristic(reqCh);
-            svc.addCharacteristic(respChar);
-            if (gattServer != null) gattServer.addService(svc);
+            }).start();
 
             activeScanCallback = new ScanCallback() {
                 @Override
@@ -243,7 +198,8 @@ public class MeshService extends Service {
                             p.lastSeen = System.currentTimeMillis();
 
                             int localHash = computeDbFingerprint();
-                            if (remoteHash != localHash && remoteHash != p.lastSyncedHash) {
+                            if (remoteHash != localHash && remoteHash != p.lastSyncedHash
+                                    && (System.currentTimeMillis() - p.lastAttemptMs) > 2500) {
                                 triggerInstantSync();
                             }
                         }
@@ -255,38 +211,81 @@ public class MeshService extends Service {
             };
 
             resumeScan();
-            bleRunning = true;
+            meshRunning = true;
             syncStatus = "Mesh Live";
-            updateNotification("Auto-sync active across mesh");
-        } catch (SecurityException e) {
+            updateNotification("Auto-sync ready");
+        } catch (Exception e) {
             return;
         }
 
+        // Fast 1.8s state beacon pulse
         new Thread(() -> {
             Random rng = new Random();
-            while (bleRunning) {
+            while (meshRunning) {
                 emitMyBeacon(rng);
-                try { Thread.sleep(2500); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(1800); } catch (InterruptedException ignored) {}
             }
         }).start();
 
+        // Watchdog & missing asset recovery every 4s
         new Thread(() -> {
-            while (bleRunning) {
+            while (meshRunning) {
                 try {
-                    Thread.sleep(5000);
+                    Thread.sleep(4000);
                     long now = System.currentTimeMillis();
-                    rxMap.entrySet().removeIf(e -> (now - e.getValue().updated) > 30000);
                     peers.entrySet().removeIf(e -> (now - e.getValue().lastSeen) > 45000);
                     int myHash = computeDbFingerprint();
-                    for (PeerNode p : peers.values()) {
-                        if (p.stateHash != myHash) {
-                            triggerInstantSync();
-                            break;
+                    boolean needsSync = hasMissingLocalAssets();
+                    if (!needsSync) {
+                        for (PeerNode p : peers.values()) {
+                            if (p.stateHash != myHash) {
+                                needsSync = true;
+                                break;
+                            }
                         }
+                    }
+                    if (needsSync && !peers.isEmpty()) {
+                        triggerInstantSync();
                     }
                 } catch (Exception ignored) {}
             }
         }).start();
+    }
+
+    private void handleRfcommServerClient(BluetoothSocket sock) {
+        try (BluetoothSocket s = sock;
+             DataInputStream dis = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()))) {
+            byte cmd = dis.readByte();
+            if (cmd == 1) {
+                // Fast JSON DB exchange
+                int len = dis.readInt();
+                if (len < 0 || len > 10_000_000) return;
+                byte[] inBytes = new byte[len];
+                dis.readFully(inBytes);
+                mergeMeshBundle(new String(inBytes, StandardCharsets.UTF_8));
+                byte[] outBytes = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+                dos.writeInt(outBytes.length);
+                dos.write(outBytes);
+                dos.flush();
+            } else if (cmd == 2) {
+                // High-speed streaming binary file transfer
+                String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
+                String name = new File(dis.readUTF()).getName();
+                File f = new File(new File(siteRoot, folder), name);
+                if (f.exists() && f.isFile()) {
+                    dos.writeLong(f.length());
+                    try (InputStream fis = new BufferedInputStream(new FileInputStream(f))) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = fis.read(buf)) != -1) dos.write(buf, 0, n);
+                    }
+                } else {
+                    dos.writeLong(-1L);
+                }
+                dos.flush();
+            }
+        } catch (Exception ignored) {}
     }
 
     private void emitMyBeacon(Random rng) {
@@ -305,7 +304,7 @@ public class MeshService extends Service {
         AdvertiseSettings as = new AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                 .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-                .setConnectable(true).build();
+                .setConnectable(false).build();
         AdvertiseData ad = new AdvertiseData.Builder().addManufacturerData(COMPANY_ID, buf.array()).build();
         try { advertiser.stopAdvertising(advCallback); } catch (Exception ignored) {}
         try { advertiser.startAdvertising(as, ad, advCallback); } catch (Exception ignored) {}
@@ -321,7 +320,9 @@ public class MeshService extends Service {
         if (scanner != null && activeScanCallback != null && canUseBle()) {
             try {
                 ScanSettings ss = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
-                ScanFilter sf = new ScanFilter.Builder().setManufacturerData(COMPANY_ID, new byte[]{0x42, 0x4E}).build();
+                ScanFilter sf = new ScanFilter.Builder()
+                        .setManufacturerData(COMPANY_ID, new byte[]{0x42, 0x4E}, new byte[]{(byte) 0xFF, (byte) 0xFF})
+                        .build();
                 scanner.startScan(Collections.singletonList(sf), ss, activeScanCallback);
             } catch (Exception ignored) {}
         }
@@ -334,253 +335,138 @@ public class MeshService extends Service {
 
     private void syncAllPeersNow() {
         if (peers.isEmpty() || !canUseBle()) return;
-        if (!gattClientLock.tryLock()) return;
+        if (!syncLock.tryLock()) return;
         syncingNow = true;
         try {
-            Thread.sleep(150 + new Random().nextInt(600));
+            // Brief randomized jitter avoids simultaneous RFCOMM collision
+            Thread.sleep(80 + new Random().nextInt(320));
             pauseScan();
-            byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
 
             for (PeerNode p : new ArrayList<>(peers.values())) {
+                p.lastAttemptMs = System.currentTimeMillis();
                 try {
                     syncStatus = "Syncing...";
-                    updateNotification("Syncing shared database & files...");
-                    byte[] resp = callPeerGatt(p.device, "POST", "/_mesh/sync", myBundle);
-                    if (resp != null && resp.length > 0) {
-                        String remoteBundle = new String(resp, StandardCharsets.UTF_8);
-                        if (remoteBundle.startsWith("{")) {
-                            mergeMeshBundle(remoteBundle);
-                            p.lastSyncedHash = computeDbFingerprint();
-                            syncBinaryCollection(p.device, "videos", "media");
-                            syncBinaryCollection(p.device, "files", "vault");
-                        }
+                    byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
+                    String remoteJson = exchangeDbRfcomm(p.device, myBundle);
+                    if (remoteJson != null && remoteJson.startsWith("{")) {
+                        mergeMeshBundle(remoteJson);
+                        int mergedHash = computeDbFingerprint();
+                        p.lastSyncedHash = mergedHash;
+                        p.stateHash = mergedHash;
+
+                        // Pass 1: Fast thumbnails & post images (< 0.3s) so UI renders instantly
+                        syncMissingKeyFiles(p.device, "videos", "thumbName", "media");
+                        syncMissingKeyFiles(p.device, "posts", "imageName", "social");
+
+                        // Pass 2: Full video files & vault documents
+                        syncMissingKeyFiles(p.device, "videos", "fileName", "media");
+                        syncMissingKeyFiles(p.device, "files", "fileName", "vault");
                     }
                 } catch (Exception ignored) {}
             }
             emitMyBeacon(new Random());
             syncStatus = "Synced";
-            updateNotification("Mesh database & files synced");
+            updateNotification("Mesh database & media synced");
         } catch (Exception ignored) {
         } finally {
             resumeScan();
             syncingNow = false;
-            gattClientLock.unlock();
+            syncLock.unlock();
         }
     }
 
-    private void syncBinaryCollection(BluetoothDevice dev, String col, String folder) {
+    private String exchangeDbRfcomm(BluetoothDevice dev, byte[] myBundle) {
+        try (BluetoothSocket sock = dev.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID)) {
+            sock.connect();
+            DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
+            DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
+            dos.writeByte(1);
+            dos.writeInt(myBundle.length);
+            dos.write(myBundle);
+            dos.flush();
+
+            int respLen = dis.readInt();
+            if (respLen <= 0 || respLen > 10_000_000) return null;
+            byte[] resp = new byte[respLen];
+            dis.readFully(resp);
+            return new String(resp, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void syncMissingKeyFiles(BluetoothDevice dev, String col, String keyField, String folder) {
         List<String> objs = extractJsonObjects(readDbRaw(col));
         File dir = new File(siteRoot, folder);
         dir.mkdirs();
         for (String o : objs) {
             boolean deleted = o.contains("\"deleted\":true");
-            String fn = extractJsonString(o, "fileName");
+            String fn = extractJsonString(o, keyField);
             if (fn.isEmpty()) continue;
-            File localFile = new File(dir, new File(fn).getName());
+            String safeName = new File(fn).getName();
+            File localFile = new File(dir, safeName);
             if (deleted) {
                 if (localFile.exists()) localFile.delete();
                 continue;
             }
             if (!localFile.exists() || localFile.length() == 0) {
-                try {
-                    syncStatus = "Syncing media...";
-                    byte[] data = callPeerGatt(dev, "GET", "/_mesh/file?folder=" + folder + "&name=" + Uri.encode(fn), new byte[0]);
-                    if (data != null && data.length > 0) {
-                        try (FileOutputStream fos = new FileOutputStream(localFile)) {
-                            fos.write(data);
-                        }
-                    }
-                } catch (Exception ignored) {}
+                syncStatus = folder.equals("media") && keyField.equals("fileName") ? "Syncing video..." : "Syncing files...";
+                downloadFileRfcomm(dev, folder, safeName, localFile);
             }
         }
     }
 
-    private synchronized void handleGattRequest(BluetoothDevice caller, int reqId, byte[] raw) {
-        if (gattServer == null || respChar == null || !canUseBle()) return;
-        int nl1 = -1, nl2 = -1;
-        for (int i = 0; i < raw.length; i++) {
-            if (raw[i] == (byte) '\n') {
-                if (nl1 < 0) nl1 = i;
-                else { nl2 = i; break; }
-            }
-        }
-        if (nl2 < 0) return;
-
-        String method = new String(raw, 0, nl1, StandardCharsets.UTF_8).trim();
-        String path   = new String(raw, nl1 + 1, nl2 - nl1 - 1, StandardCharsets.UTF_8).trim();
-        byte[] body   = Arrays.copyOfRange(raw, nl2 + 1, raw.length);
-
-        byte[] resp = execMeshInternal(method, path, body);
-
-        int mtu = peerMtu.getOrDefault(caller.getAddress(), 23);
-        int chunk = Math.max(8, Math.min(480, mtu - 16));
-        int total = Math.max(1, (int) Math.ceil((double) resp.length / chunk));
-        notifyAck.drainPermits();
-
-        for (int i = 0; i < total; i++) {
-            int off = i * chunk, len = Math.min(chunk, resp.length - off);
-            ByteBuffer pkt = ByteBuffer.allocate(12 + len).order(ByteOrder.LITTLE_ENDIAN);
-            pkt.putInt(reqId).putInt(i).putInt(total).put(resp, off, len);
-            respChar.setValue(pkt.array());
-            try {
-                boolean queued = gattServer.notifyCharacteristicChanged(caller, respChar, true);
-                if (!queued) break;
-                if (!notifyAck.tryAcquire(4, TimeUnit.SECONDS)) break;
-            } catch (Exception ignored) { break; }
-        }
+    private boolean hasMissingLocalAssets() {
+        return hasMissingInCol("videos", "thumbName", "media")
+            || hasMissingInCol("posts", "imageName", "social")
+            || hasMissingInCol("videos", "fileName", "media")
+            || hasMissingInCol("files", "fileName", "vault");
     }
 
-    private byte[] execMeshInternal(String method, String rawPath, byte[] body) {
-        String path = Uri.decode(rawPath);
-        String query = "";
-        int q = path.indexOf('?');
-        if (q >= 0) { query = path.substring(q + 1); path = path.substring(0, q); }
-
-        if (path.equals("/_mesh/sync")) {
-            if ("POST".equals(method) && body != null && body.length > 0) {
-                mergeMeshBundle(new String(body, StandardCharsets.UTF_8));
+    private boolean hasMissingInCol(String col, String keyField, String folder) {
+        File dir = new File(siteRoot, folder);
+        for (String o : extractJsonObjects(readDbRaw(col))) {
+            if (o.contains("\"deleted\":true")) continue;
+            String fn = extractJsonString(o, keyField);
+            if (!fn.isEmpty()) {
+                File f = new File(dir, new File(fn).getName());
+                if (!f.exists() || f.length() == 0) return true;
             }
-            return buildMeshBundle().getBytes(StandardCharsets.UTF_8);
         }
-        if (path.equals("/_mesh/file")) {
-            String name = "", folder = "media";
-            for (String kv : query.split("&")) {
-                if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
-                if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
-            }
-            File f = new File(new File(siteRoot, folder), name);
-            if (f.exists() && f.isFile()) {
-                try { return readBytes(new FileInputStream(f)); } catch (Exception ignored) {}
-            }
-            return new byte[0];
-        }
-        return new byte[0];
+        return false;
     }
 
-    private byte[] callPeerGatt(BluetoothDevice dev, String method, String path, byte[] body) {
-        for (int attempt = 0; attempt < 2; attempt++) {
-            byte[] res = attemptPeerGatt(dev, method, path, body);
-            if (res != null && res.length > 0) return res;
-            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
-        }
-        return new byte[0];
-    }
+    private void downloadFileRfcomm(BluetoothDevice dev, String folder, String name, File dest) {
+        File tmp = new File(dest.getParentFile(), name + ".part");
+        try (BluetoothSocket sock = dev.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID)) {
+            sock.connect();
+            DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
+            DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
+            dos.writeByte(2);
+            dos.writeUTF(folder);
+            dos.writeUTF(name);
+            dos.flush();
 
-    private void onGattPacket(BluetoothGatt g, int reqId, int[] expected, Map<Integer, byte[]> parts, CompletableFuture<byte[]> future, byte[] v) {
-        if (v == null || v.length < 12) return;
-        ByteBuffer b = ByteBuffer.wrap(v).order(ByteOrder.LITTLE_ENDIAN);
-        if (b.getInt(0) != reqId) return;
-        int idx = b.getInt(4);
-        expected[0] = b.getInt(8);
-        parts.put(idx, Arrays.copyOfRange(v, 12, v.length));
-        if (expected[0] > 0 && parts.size() >= expected[0]) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            for (int i = 0; i < expected[0]; i++) {
-                byte[] p = parts.get(i);
-                if (p != null) out.write(p, 0, p.length);
-            }
-            if (!future.isDone()) future.complete(out.toByteArray());
-            try { g.disconnect(); } catch (SecurityException ignored) {}
-        }
-    }
-
-    private byte[] attemptPeerGatt(BluetoothDevice dev, String method, String path, byte[] body) {
-        CompletableFuture<byte[]> future = new CompletableFuture<>();
-        int reqId = 100000 + new Random().nextInt(99999999);
-        Map<Integer, byte[]> parts = new ConcurrentHashMap<>();
-        final int[] expected = new int[]{-1};
-        final int[] chunkSz = new int[]{18};
-        final Semaphore writeAck = new Semaphore(0);
-
-        BluetoothGattCallback cb = new BluetoothGattCallback() {
-            @Override
-            public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
-                try {
-                    if (newState == BluetoothProfile.STATE_CONNECTED) {
-                        g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                        g.requestMtu(512);
-                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        if (!future.isDone()) future.complete(new byte[0]);
-                        g.close();
-                    }
-                } catch (SecurityException ignored) {
-                    if (!future.isDone()) future.complete(new byte[0]);
+            long totalLen = dis.readLong();
+            if (totalLen <= 0 || totalLen > 250_000_000L) return;
+            try (OutputStream fos = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                byte[] buf = new byte[16384];
+                long remaining = totalLen;
+                while (remaining > 0) {
+                    int r = dis.read(buf, 0, (int) Math.min(buf.length, remaining));
+                    if (r <= 0) break;
+                    fos.write(buf, 0, r);
+                    remaining -= r;
                 }
             }
-
-            @Override
-            public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
-                chunkSz[0] = Math.max(8, Math.min(480, mtu - 16));
-                try { g.discoverServices(); } catch (SecurityException ignored) {}
-            }
-
-            @Override
-            public void onServicesDiscovered(BluetoothGatt g, int status) {
-                BluetoothGattService svc = g.getService(SERVICE_UUID);
-                if (svc == null) {
-                    if (!future.isDone()) future.complete(new byte[0]);
-                    try { g.disconnect(); } catch (SecurityException ignored) {}
-                    return;
-                }
-                BluetoothGattCharacteristic cResp = svc.getCharacteristic(RESP_UUID);
-                try {
-                    g.setCharacteristicNotification(cResp, true);
-                    BluetoothGattDescriptor d = cResp.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"));
-                    d.setValue(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE);
-                    g.writeDescriptor(d);
-                } catch (SecurityException ignored) {}
-            }
-
-            @Override
-            public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
-                new Thread(() -> {
-                    try {
-                        BluetoothGattCharacteristic cReq = g.getService(SERVICE_UUID).getCharacteristic(REQ_UUID);
-                        cReq.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                        byte[] full = concat((method + "\n" + path + "\n").getBytes(StandardCharsets.UTF_8), body);
-                        int tot = Math.max(1, (int) Math.ceil((double) full.length / chunkSz[0]));
-                        for (int i = 0; i < tot; i++) {
-                            int off = i * chunkSz[0], len = Math.min(chunkSz[0], full.length - off);
-                            ByteBuffer pkt = ByteBuffer.allocate(12 + len).order(ByteOrder.LITTLE_ENDIAN);
-                            pkt.putInt(reqId).putInt(i).putInt(tot).put(full, off, len);
-                            cReq.setValue(pkt.array());
-                            writeAck.drainPermits();
-                            if (!g.writeCharacteristic(cReq)) break;
-                            if (!writeAck.tryAcquire(4, TimeUnit.SECONDS)) break;
-                        }
-                    } catch (Exception ignored) {}
-                }).start();
-            }
-
-            @Override
-            public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
-                writeAck.release();
-            }
-
-            @Override
-            public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
-                onGattPacket(g, reqId, expected, parts, future, c.getValue());
-            }
-
-            @Override
-            public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value) {
-                onGattPacket(g, reqId, expected, parts, future, value);
-            }
-        };
-
-        BluetoothGatt gatt = null;
-        try {
-            if (Build.VERSION.SDK_INT >= 23) {
-                gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE);
+            if (tmp.length() == totalLen) {
+                if (dest.exists()) dest.delete();
+                tmp.renameTo(dest);
             } else {
-                gatt = dev.connectGatt(this, false, cb);
+                tmp.delete();
             }
-            return future.get(180, TimeUnit.SECONDS);
         } catch (Exception e) {
-            if (gatt != null) {
-                try { gatt.disconnect(); gatt.close(); } catch (SecurityException ignored) {}
-            }
-            return new byte[0];
+            if (tmp.exists()) tmp.delete();
         }
     }
 
@@ -700,7 +586,19 @@ public class MeshService extends Service {
 
             if (rel.equals("api/status")) {
                 mimeOut[0] = "application/json";
-                return ("{\"bleActive\":" + bleRunning + ",\"syncing\":" + syncingNow + ",\"status\":\"" + esc(syncStatus) + "\"}").getBytes(StandardCharsets.UTF_8);
+                return ("{\"bleActive\":" + meshRunning + ",\"syncing\":" + syncingNow + ",\"status\":\"" + esc(syncStatus) + "\"}").getBytes(StandardCharsets.UTF_8);
+            }
+
+            if (rel.equals("api/ready")) {
+                mimeOut[0] = "application/json";
+                String folder = "media", name = "";
+                for (String kv : query.split("&")) {
+                    if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
+                    if (kv.startsWith("name=")) name = new File(Uri.decode(kv.substring(5))).getName();
+                }
+                File f = new File(new File(siteRoot, folder), name);
+                boolean ok = !name.isEmpty() && f.exists() && f.isFile() && f.length() > 0;
+                return ("{\"ready\":" + ok + "}").getBytes(StandardCharsets.UTF_8);
             }
 
             if (rel.equals("api/sync") && "POST".equals(method)) {
@@ -837,115 +735,124 @@ public class MeshService extends Service {
     private void ensureDefaultSites() {
         String sharedCss =
             "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}" +
-            "body{margin:0;min-height:100dvh;font-family:system-ui,-apple-system,sans-serif;background:radial-gradient(circle at 15% 10%,#111c33,#070b12 65%);color:#e6edf3;padding:12px 14px 28px;user-select:none}" +
-            ".topbar{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:10px;overflow-x:auto}" +
-            ".tabs{display:flex;gap:6px}" +
-            ".pill{display:inline-flex;align-items:center;justify-content:center;padding:8px 14px;border-radius:999px;background:rgba(56,139,253,0.13);border:1px solid rgba(88,166,255,0.38);color:#58a6ff;font-weight:700;font-size:12px;text-decoration:none;white-space:nowrap;box-shadow:inset 0 1px 0 rgba(255,255,255,0.1)}" +
-            ".pill:active{transform:scale(0.96)}" +
-            ".pill.active-r{background:#f85149;border-color:#f85149;color:#fff}" +
-            ".pill.active-g{background:#3fb950;border-color:#3fb950;color:#070b12}" +
-            ".pill.active-b{background:#58a6ff;border-color:#58a6ff;color:#070b12}" +
-            ".pill.active-p{background:#d2a8ff;border-color:#d2a8ff;color:#070b12}" +
-            ".pill.g{background:rgba(63,185,80,0.15);border-color:rgba(63,185,80,0.45);color:#3fb950}" +
+            "body{margin:0;min-height:100dvh;font-family:system-ui,-apple-system,sans-serif;background:radial-gradient(circle at 12% 0%,#142342 0%,#070b14 50%,#05080f 100%);color:#edf2f7;padding:0 14px 34px;user-select:none}" +
+            ".hdr{position:sticky;top:0;z-index:50;display:flex;justify-content:space-between;align-items:center;gap:8px;padding:12px 0;background:rgba(5,8,15,0.82);backdrop-filter:blur(14px);border-bottom:1px solid rgba(255,255,255,0.06);margin-bottom:12px}" +
+            ".tabs{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none}" +
+            ".tabs::-webkit-scrollbar{display:none}" +
+            ".pill{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:8px 14px;border-radius:999px;background:rgba(56,139,253,0.12);border:1px solid rgba(88,166,255,0.34);color:#79c0ff;font-weight:700;font-size:12px;text-decoration:none;white-space:nowrap;box-shadow:inset 0 1px 0 rgba(255,255,255,0.1);transition:transform .12s ease}" +
+            ".pill:active{transform:scale(0.95)}" +
+            ".pill.active-r{background:linear-gradient(135deg,#ff5f56,#e03e36);border-color:#ff7b72;color:#fff;box-shadow:0 4px 16px rgba(248,81,73,0.38)}" +
+            ".pill.active-g{background:linear-gradient(135deg,#3fb950,#2ea043);border-color:#56d364;color:#05080f;box-shadow:0 4px 16px rgba(63,185,80,0.35)}" +
+            ".pill.active-b{background:linear-gradient(135deg,#58a6ff,#388bfd);border-color:#79c0ff;color:#05080f;box-shadow:0 4px 16px rgba(88,166,255,0.35)}" +
+            ".pill.active-p{background:linear-gradient(135deg,#d2a8ff,#a371f7);border-color:#e2c5ff;color:#05080f;box-shadow:0 4px 16px rgba(210,168,255,0.35)}" +
+            ".pill.g{background:rgba(63,185,80,0.15);border-color:rgba(63,185,80,0.45);color:#56d364}" +
             ".pill.r{background:rgba(248,81,73,0.15);border-color:rgba(248,81,73,0.45);color:#ff7b72}" +
             ".pill.p{background:rgba(210,168,255,0.15);border-color:rgba(210,168,255,0.45);color:#d2a8ff}" +
-            ".pill.liked{background:#3fb950;color:#070b12;border-color:#3fb950}" +
-            ".sync-pill{font-size:11px;font-weight:700;padding:6px 11px;border-radius:999px;background:rgba(63,185,80,0.14);border:1px solid rgba(63,185,80,0.4);color:#3fb950;white-space:nowrap}" +
-            ".card{background:rgba(20,27,40,0.82);border:1px solid rgba(255,255,255,0.09);border-radius:22px;padding:15px;margin-top:12px;box-shadow:0 10px 28px rgba(0,0,0,0.45),inset 0 1px 0 rgba(255,255,255,0.05)}" +
-            "input,textarea,select{width:100%;background:#0b101b;border:1px solid #2b3548;color:#fff;padding:10px 14px;border-radius:15px;margin:6px 0;font-size:14px;outline:none;font-family:inherit}" +
-            "input:focus,textarea:focus{border-color:#58a6ff}" +
-            ".toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#161f30;border:1px solid #58a6ff;color:#fff;padding:10px 20px;border-radius:999px;font-size:13px;z-index:999;display:none;box-shadow:0 8px 24px rgba(0,0,0,0.65)}";
+            ".pill.liked{background:#3fb950;color:#05080f;border-color:#56d364}" +
+            ".sync-pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;padding:6px 12px;border-radius:999px;background:rgba(63,185,80,0.14);border:1px solid rgba(63,185,80,0.4);color:#56d364;white-space:nowrap}" +
+            ".dot{width:7px;height:7px;border-radius:999px;background:currentColor}" +
+            ".card{background:rgba(17,24,39,0.78);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.09);border-radius:24px;padding:16px;margin-top:12px;box-shadow:0 12px 30px rgba(0,0,0,0.45),inset 0 1px 0 rgba(255,255,255,0.06)}" +
+            "input,textarea,select{width:100%;background:#090e19;border:1px solid #28344b;color:#f0f6fc;padding:11px 14px;border-radius:16px;margin:6px 0;font-size:14px;outline:none;font-family:inherit}" +
+            "input:focus,textarea:focus{border-color:#58a6ff;box-shadow:0 0 0 3px rgba(88,166,255,0.15)}" +
+            ".toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#131c2e;border:1px solid #58a6ff;color:#fff;padding:10px 20px;border-radius:999px;font-size:13px;font-weight:600;z-index:999;display:none;box-shadow:0 10px 28px rgba(0,0,0,0.7)}";
 
         String navHtml =
-            "<div class='topbar'>" +
+            "<div class='hdr'>" +
             "<div class='tabs'>" +
             "<a id='t_tube' class='pill' href='index.html'>BlueTube</a>" +
             "<a id='t_gram' class='pill' href='social.html'>BlueGram</a>" +
             "<a id='t_vault' class='pill' href='vault.html'>Files & Info</a>" +
             "<a id='t_tools' class='pill' href='tools.html'>Tools</a>" +
             "</div>" +
-            "<div id='syncBadge' class='sync-pill' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Syncing database...');})\">Mesh Live</div>" +
+            "<div id='syncBadge' class='sync-pill' onclick=\"fetch('/api/sync',{method:'POST'}).then(()=>{toast('Refreshing mesh...');})\"><span class='dot'></span><span id='syncTxt'>Mesh Live</span></div>" +
             "</div>";
 
         String statusJs =
-            "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',2400);}" +
-            "async function pollStatus(){try{const s=await(await fetch('/api/status')).json();const b=document.getElementById('syncBadge');b.textContent=s.status;b.style.color=s.bleActive?'#3fb950':'#ff7b72';b.style.borderColor=s.bleActive?'rgba(63,185,80,.4)':'rgba(248,81,73,.4)';}catch(e){}}" +
-            "setInterval(pollStatus,2000);pollStatus();";
+            "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',2300);}" +
+            "async function pollStatus(){try{const s=await(await fetch('/api/status')).json();const b=document.getElementById('syncBadge');document.getElementById('syncTxt').textContent=s.status;b.style.color=s.bleActive?'#56d364':'#ff7b72';b.style.borderColor=s.bleActive?'rgba(63,185,80,.4)':'rgba(248,81,73,.4)';}catch(e){}}" +
+            "setInterval(pollStatus,1800);pollStatus();";
 
-        // 1. BlueTube (index.html)
+        // 1. BlueTube (index.html) - Proportional 16:9 Cinema Stage & Retro CRT Capsule Grid
         String tubeHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
-            ".theater{background:#090e18;border:2px solid #2b3852;border-radius:26px;padding:14px;margin-bottom:12px;box-shadow:0 12px 32px rgba(0,0,0,.65)}" +
-            "video{width:100%;max-height:360px;border-radius:18px;background:#000}" +
-            ".cap{background:linear-gradient(160deg,#161f32,#0c111c);border:2px solid #2a364e;border-radius:26px;padding:12px;margin-top:14px;box-shadow:0 10px 26px rgba(0,0,0,.5)}" +
-            ".scr{height:180px;border-radius:18px;background-color:#0b101b;background-size:cover;background-position:center;border:1px solid rgba(255,255,255,.14);position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;padding:10px}" +
-            ".crt{position:absolute;inset:0;background:repeating-linear-gradient(0deg,rgba(0,0,0,.22) 0,rgba(0,0,0,.22) 2px,transparent 2px,transparent 5px),radial-gradient(circle,transparent 55%,rgba(0,0,0,.55) 100%);pointer-events:none}" +
-            ".orb{width:50px;height:50px;border-radius:999px;background:rgba(248,81,73,.94);color:#fff;display:flex;align-items:center;justify-content:center;font-size:19px;margin:auto;box-shadow:0 0 20px rgba(248,81,73,.75);z-index:2}" +
-            ".bdg{background:rgba(7,11,18,.8);border:1px solid rgba(255,255,255,.15);padding:3px 9px;border-radius:999px;font-size:11px;color:#a5d6ff;font-family:monospace;z-index:2}" +
+            ".theater{background:linear-gradient(180deg,#0c1322,#070b13);border:1.5px solid #2d3d5c;border-radius:26px;padding:14px;margin-bottom:14px;box-shadow:0 16px 40px rgba(0,0,0,.75)}" +
+            ".stage{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:18px;overflow:hidden;border:1px solid rgba(255,255,255,.12)}" +
+            ".stage video{width:100%;height:100%;object-fit:contain;background:#000;display:block}" +
+            ".vgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:14px;margin-top:14px}" +
+            ".cap{background:linear-gradient(165deg,#151f33,#0b101b);border:1.5px solid #283650;border-radius:24px;padding:12px;box-shadow:0 10px 26px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.07);display:flex;flex-direction:column;justify-content:space-between}" +
+            ".scr{position:relative;width:100%;aspect-ratio:16/9;border-radius:16px;background-color:#090e18;background-size:cover;background-position:center;border:1px solid rgba(255,255,255,.14);overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;padding:10px}" +
+            ".crt{position:absolute;inset:0;background:repeating-linear-gradient(0deg,rgba(0,0,0,.2) 0,rgba(0,0,0,.2) 2px,transparent 2px,transparent 5px),radial-gradient(circle,transparent 52%,rgba(0,0,0,.58) 100%);pointer-events:none}" +
+            ".orb{width:48px;height:48px;border-radius:999px;background:rgba(248,81,73,.94);color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;margin:auto;box-shadow:0 0 22px rgba(248,81,73,.75);z-index:2;padding-left:3px}" +
+            ".bdg{background:rgba(5,8,15,.82);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.15);padding:3px 9px;border-radius:999px;font-size:10px;font-weight:700;color:#a5d6ff;font-family:monospace;z-index:2}" +
+            ".vtitle{margin:10px 0 4px;font-size:15px;font-weight:700;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}" +
+            ".vdesc{color:#8b949e;font-size:12.5px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}" +
             "</style></head><body oncontextmenu='return false'>" + navHtml +
             "<div id='th' class='theater' style='display:none'>" +
-            "<video id='pl' controls playsinline></video>" +
-            "<h3 id='nt' style='margin:10px 0 4px'></h3>" +
-            "<div id='nm' style='color:#3fb950;font-size:12px;font-family:monospace'></div>" +
-            "<p id='nd' style='color:#c9d1d9;font-size:13px;margin:6px 0 0;user-select:text'></p>" +
+            "<div class='stage'><video id='pl' controls playsinline></video></div>" +
+            "<div style='display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-top:12px'>" +
+            "<div><h3 id='nt' style='margin:0 0 4px;font-size:17px'></h3><div id='nm' style='color:#56d364;font-size:12px;font-family:monospace'></div></div>" +
+            "<div class='pill r' style='padding:6px 12px;font-size:11px' onclick=\"pl.pause();th.style.display='none'\">Close</div>" +
+            "</div>" +
+            "<p id='nd' style='color:#c9d1d9;font-size:13px;margin:8px 0 0;line-height:1.45;user-select:text'></p>" +
             "</div>" +
             "<div class='card' style='margin-top:0'>" +
             "<div style='display:flex;justify-content:space-between;align-items:center' onclick=\"upBox.style.display=upBox.style.display==='none'?'block':'none'\">" +
-            "<b>+ Upload Video to BlueTube</b><span style='color:#8b949e;font-size:12px'>Tap to open</span></div>" +
-            "<div id='upBox' style='display:none;margin-top:8px'>" +
+            "<b style='font-size:14px'>+ Upload Video to BlueTube</b><span class='pill r' style='padding:5px 12px;font-size:11px'>New Video</span></div>" +
+            "<div id='upBox' style='display:none;margin-top:10px'>" +
             "<input id='vt' placeholder='Video Title' onkeydown=\"if(event.key==='Enter')vd.focus()\">" +
             "<input id='vd' placeholder='Description (Optional)'>" +
             "<input type='file' id='vf' accept='video/mp4,video/webm'>" +
-            "<div class='pill r' onclick='up()'>Publish Video</div> <span id='st' style='color:#3fb950;font-size:12px;margin-left:8px'></span>" +
+            "<div style='display:flex;align-items:center;gap:10px;margin-top:4px'><div class='pill r' onclick='up()'>Publish Video</div><span id='st' style='color:#56d364;font-size:12px'></span></div>" +
             "</div></div>" +
             "<div id='em' class='card' style='display:none;border-color:#58a6ff'>" +
             "<h4 style='margin:0 0 6px'>Edit Video Details</h4>" +
             "<input id='et' placeholder='Title'>" +
             "<textarea id='ed' rows='2' placeholder='Description'></textarea>" +
-            "<div class='pill g' onclick='saveEd()'>Save</div> <div class='pill' onclick=\"em.style.display='none'\">Cancel</div>" +
+            "<div style='display:flex;gap:8px;margin-top:4px'><div class='pill g' onclick='saveEd()'>Save Changes</div><div class='pill' onclick=\"em.style.display='none'\">Cancel</div></div>" +
             "</div>" +
-            "<div id='vl'></div><div id='toast' class='toast'></div>" +
+            "<div id='vl' class='vgrid'></div><div id='toast' class='toast'></div>" +
             "<script>t_tube.className='pill active-r';" + statusJs +
             "let cu=localStorage.getItem('bg_u')||'guest',vids=[],eid='',lastJson='';" +
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
             "function fmtSz(b){if(!b)return 'VHS';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
-            "function captureThumb(file){return new Promise(res=>{try{const v=document.createElement('video');v.muted=true;v.playsInline=true;v.src=URL.createObjectURL(file);v.onloadeddata=()=>{v.currentTime=Math.min(0.6,(v.duration||1)/3);};v.onseeked=()=>{const c=document.createElement('canvas');c.width=320;c.height=180;c.getContext('2d').drawImage(v,0,0,320,180);const url=c.toDataURL('image/jpeg',0.6);URL.revokeObjectURL(v.src);res(url);};v.onerror=()=>res('');setTimeout(()=>res(''),3500);}catch(e){res('');}});}" +
-            "async function up(){const f=vf.files[0];if(!f){toast('Choose a video first');return;}st.textContent='Publishing...';const thumb=await captureThumb(f);const fn=Date.now()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');await fetch('_upload?folder=media&name='+encodeURIComponent(fn),{method:'POST',body:f});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify({id:'v_'+Date.now()+'_'+Math.floor(Math.random()*9999),fileName:fn,owner:cu,title:vt.value.trim()||f.name,description:vd.value.trim()||'Shared on BlueTube',sizeBytes:f.size,thumb:thumb,deleted:false,updatedAt:Date.now()})});vt.value='';vd.value='';vf.value='';st.textContent='';upBox.style.display='none';toast('Video published & syncing');ld();}" +
-            "function playV(id){const v=vids.find(x=>x.id===id);if(!v)return;th.style.display='block';pl.src='/media/'+encodeURIComponent(v.fileName);pl.play();nt.textContent=v.title;nm.textContent='@'+v.owner+' \u2022 '+fmtSz(v.sizeBytes);nd.textContent=v.description||'';window.scrollTo({top:0,behavior:'smooth'});}" +
+            "function fmtDur(s){if(!s||isNaN(s))return '';const m=Math.floor(s/60),sec=Math.floor(s%60);return m+':'+(sec<10?'0':'')+sec;}" +
+            "function captureMeta(file){return new Promise(res=>{try{const v=document.createElement('video');v.muted=true;v.playsInline=true;v.src=URL.createObjectURL(file);v.onloadeddata=()=>{v.currentTime=Math.min(0.6,(v.duration||1)/3);};v.onseeked=()=>{const dur=fmtDur(v.duration);const c=document.createElement('canvas');c.width=480;c.height=270;c.getContext('2d').drawImage(v,0,0,480,270);c.toBlob(blob=>{URL.revokeObjectURL(v.src);res({blob,dur});},'image/jpeg',0.72);};v.onerror=()=>res({blob:null,dur:''});setTimeout(()=>res({blob:null,dur:''}),4000);}catch(e){res({blob:null,dur:''});}});}" +
+            "async function up(){const f=vf.files[0];if(!f){toast('Select a video file first');return;}st.textContent='Publishing...';const ts=Date.now();const meta=await captureMeta(f);let thumbName='';if(meta.blob){thumbName='th_'+ts+'.jpg';await fetch('_upload?folder=media&name='+encodeURIComponent(thumbName),{method:'POST',body:meta.blob});}const fn=ts+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');await fetch('_upload?folder=media&name='+encodeURIComponent(fn),{method:'POST',body:f});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify({id:'v_'+ts+'_'+Math.floor(Math.random()*9999),fileName:fn,thumbName:thumbName,owner:cu,title:vt.value.trim()||f.name,description:vd.value.trim()||'Shared on BlueTube',duration:meta.dur,sizeBytes:f.size,deleted:false,updatedAt:Date.now()})});vt.value='';vd.value='';vf.value='';st.textContent='';upBox.style.display='none';toast('Published to BlueTube');ld();}" +
+            "async function playV(id){const v=vids.find(x=>x.id===id);if(!v)return;const chk=await(await fetch('/api/ready?folder=media&name='+encodeURIComponent(v.fileName))).json();if(!chk.ready){toast('Video is still syncing from mesh...');return;}th.style.display='block';pl.src='/media/'+encodeURIComponent(v.fileName);pl.play();nt.textContent=v.title;nm.textContent='@'+v.owner+(v.duration?' \u2022 '+v.duration:'')+' \u2022 '+fmtSz(v.sizeBytes);nd.textContent=v.description||'';window.scrollTo({top:0,behavior:'smooth'});}" +
             "function openEd(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;eid=id;et.value=v.title;ed.value=v.description||'';em.style.display='block';et.focus();}" +
             "async function saveEd(){const v=vids.find(x=>x.id===eid);if(!v||v.owner!==cu)return;v.title=et.value.trim()||v.fileName;v.description=ed.value.trim();v.updatedAt=Date.now();em.style.display='none';await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video updated');ld();}" +
-            "async function delV(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;v.deleted=true;v.updatedAt=Date.now();await fetch('_delete_file',{method:'POST',body:'media|'+v.fileName});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video deleted');ld();}" +
-            "async function ld(){const raw=await(await fetch('_bluedb/videos')).text();if(raw===lastJson)return;lastJson=raw;vids=JSON.parse(raw);vl.innerHTML=vids.slice().reverse().filter(v=>!v.deleted).map(v=>`<div class='cap'><div class='scr' style=\"${v.thumb?`background-image:url('${v.thumb}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE RETRO</span><span class='bdg'>${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg'>OFFLINE READY</span></div></div><h4 style='margin:10px 0 4px' onclick=\"playV('${v.id}')\">${esc(v.title)}</h4><div style='color:#8b949e;font-size:13px'>${esc(v.description)}</div>${v.owner===cu?`<div style='margin-top:8px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:12px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:12px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`).join('')||'<div class=\"card\" style=\"color:#8b949e\">No videos on BlueTube yet. Tap + Upload Video above!</div>';}" +
-            "setInterval(ld,2000);ld();</script></body></html>";
+            "async function delV(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;v.deleted=true;v.updatedAt=Date.now();await fetch('_delete_file',{method:'POST',body:'media|'+v.fileName});if(v.thumbName)await fetch('_delete_file',{method:'POST',body:'media|'+v.thumbName});await fetch('_bluedb/videos',{method:'POST',body:JSON.stringify(v)});toast('Video deleted');ld();}" +
+            "async function ld(){const raw=await(await fetch('_bluedb/videos')).text();if(raw===lastJson)return;lastJson=raw;vids=JSON.parse(raw);vl.innerHTML=vids.slice().reverse().filter(v=>!v.deleted).map(v=>`<div class='cap'><div><div class='scr' style=\"${v.thumbName?`background-image:url('/media/${encodeURIComponent(v.thumbName)}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE</span><span class='bdg'>${v.duration?v.duration+' \u2022 ':''}${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg' style='color:#56d364'>PLAY</span></div></div><div class='vtitle' onclick=\"playV('${v.id}')\">${esc(v.title)}</div><div class='vdesc'>${esc(v.description)}</div></div>${v.owner===cu?`<div style='margin-top:10px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:11px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:11px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`).join('')||'<div class=\"card\" style=\"color:#8b949e;grid-column:1/-1\">No videos yet. Tap + Upload Video to publish!</div>';}" +
+            "setInterval(ld,1800);ld();</script></body></html>";
 
-        // 2. BlueGram Social (social.html)
+        // 2. BlueGram Social (social.html) - Cross-Device Accounts & Binary Photo Posts
         String socialHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
-            ".av{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:999px;font-weight:800;color:#070b12;margin-right:10px;flex-shrink:0}" +
-            ".cmt{background:rgba(0,0,0,.32);padding:8px 12px;border-radius:14px;margin-top:6px;font-size:13px;display:flex;justify-content:space-between;align-items:center}" +
-            ".pimg{width:100%;max-height:280px;object-fit:cover;border-radius:16px;margin-top:8px;border:1px solid rgba(255,255,255,.1)}" +
+            ".av{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:999px;font-weight:800;font-size:16px;color:#05080f;margin-right:10px;flex-shrink:0;box-shadow:0 4px 12px rgba(0,0,0,.4)}" +
+            ".cmt{background:rgba(5,8,15,.45);border:1px solid rgba(255,255,255,.06);padding:8px 12px;border-radius:14px;margin-top:6px;font-size:13px;display:flex;justify-content:space-between;align-items:center}" +
+            ".pimg{width:100%;max-height:340px;object-fit:cover;border-radius:18px;margin-top:10px;border:1px solid rgba(255,255,255,.1);display:block}" +
             "</style></head><body oncontextmenu='return false'>" + navHtml +
             "<div class='card' id='lc' style='margin-top:0'>" +
-            "<h3 style='margin:0 0 6px'>BlueGram Account</h3>" +
-            "<div style='color:#8b949e;font-size:12px;margin-bottom:6px'>Create once or sign in from any Android device.</div>" +
+            "<h3 style='margin:0 0 4px;font-size:16px'>BlueGram Account</h3>" +
+            "<div style='color:#8b949e;font-size:12px;margin-bottom:8px'>Create once or sign in with your credentials from any device.</div>" +
             "<input id='u' placeholder='Username (e.g. sanchu)' onkeydown=\"if(event.key==='Enter')p.focus()\">" +
             "<input id='p' type='password' placeholder='Passcode (Press Enter)' onkeydown=\"if(event.key==='Enter')auth()\">" +
-            "<div class='pill g' onclick='auth()'>Sign In / Create Account</div>" +
+            "<div class='pill g' style='margin-top:4px' onclick='auth()'>Sign In / Create Account</div>" +
             "</div>" +
             "<div class='card' id='pc' style='display:none;margin-top:0'>" +
-            "<div style='display:flex;justify-content:space-between;align-items:center'>" +
-            "<div style='display:flex;align-items:center'><div id='pav' class='av'>U</div><div><b id='ptit'></b> <span id='pbdg' style='font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(88,166,255,.18);color:#58a6ff'></span><div id='pbio' style='color:#8b949e;font-size:12px;margin-top:2px'></div></div></div>" +
-            "<div style='display:flex;gap:6px'><div class='pill' onclick=\"ep.style.display=ep.style.display==='none'?'block':'none'\">Edit</div><div class='pill r' onclick='logout()'>Out</div></div>" +
+            "<div style='display:flex;justify-content:space-between;align-items:center;gap:8px'>" +
+            "<div style='display:flex;align-items:center'><div id='pav' class='av'>U</div><div><b id='ptit'></b> <span id='pbdg' style='font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(88,166,255,.18);color:#79c0ff'></span><div id='pbio' style='color:#8b949e;font-size:12px;margin-top:2px'></div></div></div>" +
+            "<div style='display:flex;gap:6px'><div class='pill' style='padding:6px 12px' onclick=\"ep.style.display=ep.style.display==='none'?'block':'none'\">Edit</div><div class='pill r' style='padding:6px 12px' onclick='logout()'>Out</div></div>" +
             "</div>" +
-            "<div id='ep' style='display:none;margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08)'>" +
+            "<div id='ep' style='display:none;margin-top:12px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08)'>" +
             "<input id='dn' placeholder='Display Name'>" +
             "<input id='bg' placeholder='Status Badge'>" +
             "<input id='bi' placeholder='Bio'>" +
             "<select id='cl'><option value='#3fb950'>Emerald Green</option><option value='#58a6ff'>Cyber Blue</option><option value='#ff7b72'>Coral Red</option><option value='#d2a8ff'>Neon Purple</option><option value='#f0883e'>Retro Amber</option></select>" +
-            "<div class='pill g' onclick='saveProf()'>Save Profile</div>" +
+            "<div class='pill g' style='margin-top:4px' onclick='saveProf()'>Save Profile</div>" +
             "</div></div>" +
             "<div class='card'><textarea id='pt' rows='3' placeholder='Share a post with everyone...'></textarea>" +
-            "<div style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'>" +
+            "<div style='display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px'>" +
             "<div class='pill g' onclick='pub()'>Publish Post</div>" +
             "<label class='pill' style='cursor:pointer'>+ Photo<input type='file' id='pimg' accept='image/*' style='display:none' onchange=\"imgLbl.textContent=this.files[0]?this.files[0].name:''\"></label>" +
             "<span id='imgLbl' style='font-size:12px;color:#8b949e'></span>" +
@@ -955,74 +862,82 @@ public class MeshService extends Service {
             "let cu=localStorage.getItem('bg_u')||'',users=[],posts=[],lastSnap='';" +
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
             "function logout(){cu='';localStorage.removeItem('bg_u');renderProf();renderFeed();toast('Signed out');}" +
-            "function compressImg(file){return new Promise(res=>{if(!file){res('');return;}const r=new FileReader();r.onload=e=>{const im=new Image();im.onload=()=>{const c=document.createElement('canvas');const max=480;const sc=Math.min(1,max/Math.max(im.width,im.height));c.width=im.width*sc;c.height=im.height*sc;c.getContext('2d').drawImage(im,0,0,c.width,c.height);res(c.toDataURL('image/jpeg',0.6));};im.onerror=()=>res('');im.src=e.target.result;};r.readAsDataURL(file);});}" +
+            "function compressImgBlob(file){return new Promise(res=>{if(!file){res(null);return;}const r=new FileReader();r.onload=e=>{const im=new Image();im.onload=()=>{const c=document.createElement('canvas');const max=720;const sc=Math.min(1,max/Math.max(im.width,im.height));c.width=im.width*sc;c.height=im.height*sc;c.getContext('2d').drawImage(im,0,0,c.width,c.height);c.toBlob(b=>res(b),'image/jpeg',0.72);};im.onerror=()=>res(null);im.src=e.target.result;};r.readAsDataURL(file);});}" +
             "async function auth(){const uv=u.value.trim().toLowerCase(),pv=p.value.trim();if(!uv||!pv){toast('Enter username & passcode');return;}users=await(await fetch('_bluedb/users')).json();const f=users.find(x=>x.u===uv);if(f&&f.p!==pv){toast('Wrong passcode for @'+uv);return;}if(!f)await fetch('_bluedb/users',{method:'POST',body:JSON.stringify({u:uv,p:pv,displayName:uv,badge:'Member',bio:'BlueNet Member',color:'#3fb950',updatedAt:Date.now()})});cu=uv;localStorage.setItem('bg_u',cu);lastSnap='';toast('Signed in as @'+cu);loadAll();}" +
-            "async function saveProf(){const f=users.find(x=>x.u===cu);if(!f)return;f.displayName=dn.value.trim()||cu;f.badge=bg.value.trim()||'Member';f.bio=bi.value.trim();f.color=cl.value;f.updatedAt=Date.now();await fetch('_bluedb/users',{method:'POST',body:JSON.stringify(f)});ep.style.display='none';lastSnap='';toast('Profile updated');loadAll();}" +
+            "async function saveProf(){const f=users.find(x=>x.u===cu);if(!f)return;f.displayName=dn.value.trim()||cu;f.badge=bg.value.trim()||'Member';f.bio=bi.value.trim();f.color=cl.value;f.updatedAt=Date.now();await fetch('_bluedb/users',{method:'POST',body:JSON.stringify(f)});ep.style.display='none';lastSnap='';toast('Profile saved');loadAll();}" +
             "function renderProf(){lc.style.display=cu?'none':'block';pc.style.display=cu?'block':'none';if(!cu)return;const f=users.find(x=>x.u===cu)||{displayName:cu,badge:'Member',bio:'',color:'#3fb950'};pav.style.background=f.color||'#3fb950';pav.textContent=(f.displayName||cu)[0].toUpperCase();ptit.textContent=(f.displayName||cu)+' (@'+cu+')';pbdg.textContent=f.badge||'Member';pbio.textContent=f.bio||'';dn.value=f.displayName||cu;bg.value=f.badge||'';bi.value=f.bio||'';cl.value=f.color||'#3fb950';}" +
-            "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}if(!pt.value.trim()&&!pimg.files[0])return;const imgData=await compressImg(pimg.files[0]);await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify({id:'p_'+Date.now()+'_'+Math.floor(Math.random()*9999),author:cu,text:pt.value.trim(),image:imgData,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()})});pt.value='';pimg.value='';imgLbl.textContent='';lastSnap='';toast('Post published');loadAll();}" +
+            "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}if(!pt.value.trim()&&!pimg.files[0])return;const ts=Date.now();let imageName='';if(pimg.files[0]){const blob=await compressImgBlob(pimg.files[0]);if(blob){imageName='img_'+ts+'.jpg';await fetch('_upload?folder=social&name='+encodeURIComponent(imageName),{method:'POST',body:blob});}}await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify({id:'p_'+ts+'_'+Math.floor(Math.random()*9999),author:cu,text:pt.value.trim(),imageName:imageName,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()})});pt.value='';pimg.value='';imgLbl.textContent='';lastSnap='';toast('Published');loadAll();}" +
             "async function likeP(id){if(!cu){toast('Sign in to like');return;}const p=posts.find(x=>x.id===id);if(!p)return;p.likes=p.likes||[];const i=p.likes.indexOf(cu);i>=0?p.likes.splice(i,1):p.likes.push(cu);p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
             "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+Date.now(),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
             "async function delCmt(pid,cid){const p=posts.find(x=>x.id===pid);if(!p||!p.comments)return;p.comments=p.comments.filter(c=>!(c.cid===cid&&c.author===cu));p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
-            "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';toast('Post deleted');loadAll();}" +
-            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.45;user-select:text'>${esc(p.text)}</p>`:''}${p.image?`<img class='pimg' src='${p.image}'>`:''}<div style='display:flex;gap:8px;margin-top:8px'><div class='pill ${lk?'liked':''}' onclick=\"likeP('${p.id}')\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Comment + Enter' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet.</div>';}" +
+            "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();if(p.imageName)await fetch('_delete_file',{method:'POST',body:'social|'+p.imageName});await fetch('_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';toast('Post deleted');loadAll();}" +
+            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(p.text)}</p>`:''}${p.imageName?`<img class='pimg' src='/social/${encodeURIComponent(p.imageName)}' onerror=\"this.style.display='none'\">`:''}<div style='display:flex;gap:8px;margin-top:10px'><div class='pill ${lk?'liked':''}' onclick=\"likeP('${p.id}')\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Write a comment...' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet. Share the first post!</div>';}" +
             "async function loadAll(){const uRaw=await(await fetch('_bluedb/users')).text();const pRaw=await(await fetch('_bluedb/posts')).text();if(uRaw+pRaw===lastSnap)return;lastSnap=uRaw+pRaw;users=JSON.parse(uRaw);posts=JSON.parse(pRaw);renderProf();renderFeed();}" +
-            "setInterval(loadAll,2000);loadAll();</script></body></html>";
+            "setInterval(loadAll,1800);loadAll();</script></body></html>";
 
-        // 3. BlueVault - Free Files & Information Hub (vault.html)
+        // 3. BlueVault - Files & Information Hub (vault.html)
         String vaultHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss + "</style></head><body oncontextmenu='return false'>" + navHtml +
             "<div class='card' style='margin-top:0'>" +
-            "<h3 style='margin:0 0 6px'>Share Files & Information</h3>" +
-            "<div style='color:#8b949e;font-size:12px;margin-bottom:8px'>Any file (APK, PDF, ZIP, image, audio) or info note syncs automatically to every device.</div>" +
+            "<h3 style='margin:0 0 4px;font-size:16px'>Share Files & Information</h3>" +
+            "<div style='color:#8b949e;font-size:12px;margin-bottom:8px'>Share any APK, PDF, ZIP, audio, document, or info note across every device automatically.</div>" +
             "<input id='ft' placeholder='Title / Topic'>" +
-            "<textarea id='fn' rows='2' placeholder='Information, guide, link, or description...'></textarea>" +
+            "<textarea id='fn' rows='2' placeholder='Information, guide, credentials, or description...'></textarea>" +
             "<input type='file' id='ff'>" +
-            "<div class='pill' onclick='shareItem()'>Publish to Shared Vault</div> <span id='vst' style='color:#3fb950;font-size:12px;margin-left:8px'></span>" +
+            "<div style='display:flex;align-items:center;gap:10px;margin-top:4px'><div class='pill' onclick='shareItem()'>Publish to Shared Vault</div><span id='vst' style='color:#56d364;font-size:12px'></span></div>" +
             "</div>" +
             "<div id='fl'></div><div id='toast' class='toast'></div>" +
             "<script>t_vault.className='pill active-b';" + statusJs +
             "let cu=localStorage.getItem('bg_u')||'guest',items=[],lastV='';" +
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
-            "function fmtSz(b){if(!b)return 'INFO';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
-            "async function shareItem(){const f=ff.files[0];if(!f&&!ft.value.trim()&&!fn.value.trim()){toast('Add a file or info note');return;}vst.textContent='Syncing...';let stored='',orig='',mime='',sz=0;if(f){stored=Date.now()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');orig=f.name;mime=f.type||'application/octet-stream';sz=f.size;await fetch('_upload?folder=vault&name='+encodeURIComponent(stored),{method:'POST',body:f});}await fetch('_bluedb/files',{method:'POST',body:JSON.stringify({id:'f_'+Date.now()+'_'+Math.floor(Math.random()*9999),fileName:stored,displayName:orig,mimeType:mime,sizeBytes:sz,title:ft.value.trim()||orig||'Shared Info',note:fn.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()})});ft.value='';fn.value='';ff.value='';vst.textContent='';toast('Published to all devices');ldV();}" +
+            "function fmtSz(b){if(!b)return 'NOTE';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
+            "function extTag(n){if(!n||!n.includes('.'))return 'INFO';return n.split('.').pop().toUpperCase().slice(0,5);}" +
+            "async function shareItem(){const f=ff.files[0];if(!f&&!ft.value.trim()&&!fn.value.trim()){toast('Add a file or info note');return;}vst.textContent='Publishing...';let stored='',orig='',mime='',sz=0;if(f){stored=Date.now()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');orig=f.name;mime=f.type||'application/octet-stream';sz=f.size;await fetch('_upload?folder=vault&name='+encodeURIComponent(stored),{method:'POST',body:f});}await fetch('_bluedb/files',{method:'POST',body:JSON.stringify({id:'f_'+Date.now()+'_'+Math.floor(Math.random()*9999),fileName:stored,displayName:orig,mimeType:mime,sizeBytes:sz,title:ft.value.trim()||orig||'Shared Info',note:fn.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()})});ft.value='';fn.value='';ff.value='';vst.textContent='';toast('Published to all devices');ldV();}" +
             "function saveDl(id){const x=items.find(i=>i.id===id);if(!x||!x.fileName)return;if(window.BlueBridge){toast(BlueBridge.saveToDownloads('vault',x.fileName,x.displayName||x.fileName,x.mimeType));}else{window.open('/vault/'+encodeURIComponent(x.fileName));}}" +
             "async function delF(id){const x=items.find(i=>i.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();if(x.fileName)await fetch('_delete_file',{method:'POST',body:'vault|'+x.fileName});await fetch('_bluedb/files',{method:'POST',body:JSON.stringify(x)});toast('Deleted');ldV();}" +
-            "async function ldV(){const raw=await(await fetch('_bluedb/files')).text();if(raw===lastV)return;lastV=raw;items=JSON.parse(raw);fl.innerHTML=items.slice().reverse().filter(x=>!x.deleted).map(x=>`<div class='card'><div style='display:flex;justify-content:space-between;align-items:center'><b>${esc(x.title)}</b><span style='font-size:11px;padding:3px 9px;border-radius:999px;background:rgba(88,166,255,.15);color:#58a6ff;font-family:monospace'>${fmtSz(x.sizeBytes)}</span></div><div style='color:#8b949e;font-size:12px;margin-top:2px'>Shared by @${esc(x.owner)}</div>${x.note?`<p style='margin:8px 0;font-size:14px;line-height:1.45;user-select:text;white-space:pre-wrap'>${esc(x.note)}</p>`:''}<div style='display:flex;gap:8px;margin-top:8px'>${x.fileName?`<div class='pill g' onclick=\"saveDl('${x.id}')\">Save File (${esc(x.displayName||x.fileName)})</div>`:''}${x.owner===cu?`<div class='pill r' onclick=\"delF('${x.id}')\">Delete</div>`:''}</div></div>`).join('')||'<div class=\"card\" style=\"color:#8b949e\">No files or info shared yet.</div>';}" +
-            "setInterval(ldV,2000);ldV();</script></body></html>";
+            "async function ldV(){const raw=await(await fetch('_bluedb/files')).text();if(raw===lastV)return;lastV=raw;items=JSON.parse(raw);fl.innerHTML=items.slice().reverse().filter(x=>!x.deleted).map(x=>`<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;gap:8px'><b style='font-size:15px'>${esc(x.title)}</b><span style='font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(88,166,255,.15);color:#79c0ff;font-family:monospace'>${extTag(x.displayName)} &bull; ${fmtSz(x.sizeBytes)}</span></div><div style='color:#8b949e;font-size:12px;margin-top:3px'>Shared by @${esc(x.owner)}</div>${x.note?`<p style='margin:10px 0;font-size:14px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(x.note)}</p>`:''}<div style='display:flex;gap:8px;margin-top:10px;flex-wrap:wrap'>${x.fileName?`<div class='pill g' onclick=\"saveDl('${x.id}')\">Save File (${esc(x.displayName||x.fileName)})</div>`:''}${x.owner===cu?`<div class='pill r' onclick=\"delF('${x.id}')\">Delete</div>`:''}</div></div>`).join('')||'<div class=\"card\" style=\"color:#8b949e\">No files or info shared yet.</div>';}" +
+            "setInterval(ldV,1800);ldV();</script></body></html>";
 
-        // 4. BlueTools - Shared Offline Utilities & Custom Mini-Tools (tools.html)
+        // 4. BlueTools - Shared Utilities & Mini-App Studio (tools.html)
         String toolsHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss + "textarea{font-family:monospace;font-size:12px}iframe{width:100%;height:340px;border:1px solid rgba(255,255,255,.12);border-radius:18px;background:#070b12;margin-top:8px}</style></head><body oncontextmenu='return false'>" + navHtml +
+            "<style>" + sharedCss + "textarea.code{font-family:monospace;font-size:12px}iframe{width:100%;height:340px;border:1px solid rgba(255,255,255,.12);border-radius:18px;background:#05080f;margin-top:10px}</style></head><body oncontextmenu='return false'>" + navHtml +
             "<div class='card' style='margin-top:0'>" +
-            "<h3 style='margin:0 0 6px'>Live Mesh Bulletin</h3>" +
-            "<div style='display:flex;gap:8px'><input id='bm' style='margin:0' placeholder='Post live bulletin to everyone + Enter' onkeydown=\"if(event.key==='Enter')sendB()\"><div class='pill p' onclick='sendB()'>Post</div></div>" +
-            "<div id='bl' style='margin-top:8px;max-height:160px;overflow-y:auto;font-size:13px;user-select:text'></div>" +
+            "<h3 style='margin:0 0 6px;font-size:16px'>Live Mesh Bulletin</h3>" +
+            "<div style='display:flex;gap:8px'><input id='bm' style='margin:0' placeholder='Broadcast live message to everyone...' onkeydown=\"if(event.key==='Enter')sendB()\"><div class='pill p' onclick='sendB()'>Post</div></div>" +
+            "<div id='bl' style='margin-top:8px;max-height:170px;overflow-y:auto;font-size:13px;user-select:text'></div>" +
             "</div>" +
             "<div class='card'>" +
-            "<h3 style='margin:0 0 6px'>Offline Unit & Storage Calculator</h3>" +
+            "<h3 style='margin:0 0 6px;font-size:16px'>Offline Unit & Storage Calculator</h3>" +
             "<div style='display:flex;gap:8px'><input id='cv' type='number' style='margin:0' placeholder='Enter value' oninput='calc()'><select id='cuSel' style='margin:0' onchange='calc()'><option value='mb_kb'>MB to KB</option><option value='gb_mb'>GB to MB</option><option value='km_mi'>KM to Miles</option><option value='c_f'>Celsius to Fahrenheit</option></select></div>" +
-            "<div id='cr' style='margin-top:8px;color:#3fb950;font-weight:700;font-size:15px'>Result: —</div>" +
+            "<div id='cr' style='margin-top:8px;color:#56d364;font-weight:700;font-size:14px'>Result: —</div>" +
+            "</div>" +
+            "<div class='card'>" +
+            "<h3 style='margin:0 0 6px;font-size:16px'>Offline Text & Base64 Encoder</h3>" +
+            "<textarea id='encIn' rows='2' placeholder='Enter text to encode/decode...' oninput='runEnc()'></textarea>" +
+            "<div style='display:flex;gap:6px;flex-wrap:wrap'><div class='pill' onclick=\"encMode='b64e';runEnc()\">Base64 Encode</div><div class='pill' onclick=\"encMode='b64d';runEnc()\">Base64 Decode</div><div class='pill' onclick=\"encMode='hex';runEnc()\">Hex</div></div>" +
+            "<div id='encOut' style='margin-top:8px;padding:10px;border-radius:14px;background:#090e19;border:1px solid #28344b;font-family:monospace;font-size:12px;word-break:break-all;user-select:text;color:#a5d6ff'>Ready</div>" +
             "</div>" +
             "<div class='card'>" +
             "<div style='display:flex;justify-content:space-between;align-items:center' onclick=\"tb.style.display=tb.style.display==='none'?'block':'none'\">" +
-            "<b>+ Publish Custom Tool to All Phones</b><span style='color:#8b949e;font-size:12px'>Tap to build</span></div>" +
-            "<div id='tb' style='display:none;margin-top:8px'>" +
-            "<input id='tn' placeholder='Tool Name (e.g. Offline Notepad)'>" +
+            "<b style='font-size:14px'>+ Publish Custom Tool to All Phones</b><span class='pill p' style='padding:5px 12px;font-size:11px'>Build Tool</span></div>" +
+            "<div id='tb' style='display:none;margin-top:10px'>" +
+            "<input id='tn' placeholder='Tool Name (e.g. Offline Scratchpad)'>" +
             "<input id='td' placeholder='Short Description'>" +
-            "<textarea id='tc' rows='7' placeholder='HTML/JS tool code...'><!DOCTYPE html><html><body style='background:#070b12;color:#fff;font-family:sans-serif;padding:14px'><h3>Shared Scratchpad</h3><textarea id='s' style='width:100%;height:180px;background:#0f1726;color:#fff;border:1px solid #30363d;border-radius:12px;padding:10px' oninput=\"localStorage.setItem('pad',this.value)\"></textarea><script>s.value=localStorage.getItem('pad')||'';</script></body></html></textarea>" +
-            "<div class='pill p' onclick='pubTool()'>Sync Tool to Everyone</div>" +
+            "<textarea id='tc' class='code' rows='7' placeholder='HTML/JS code...'><!DOCTYPE html><html><body style='background:#05080f;color:#fff;font-family:sans-serif;padding:14px'><h3>Offline Scratchpad</h3><textarea id='s' style='width:100%;height:190px;background:#0f1726;color:#fff;border:1px solid #30363d;border-radius:14px;padding:10px' oninput=\"localStorage.setItem('pad',this.value)\"></textarea><script>s.value=localStorage.getItem('pad')||'';</script></body></html></textarea>" +
+            "<div class='pill p' style='margin-top:4px' onclick='pubTool()'>Sync Tool to Everyone</div>" +
             "</div></div>" +
             "<div id='tl'></div><div id='toast' class='toast'></div>" +
             "<script>t_tools.className='pill active-p';" + statusJs +
-            "let cu=localStorage.getItem('bg_u')||'guest',tools=[],lastB='',lastT='';" +
+            "let cu=localStorage.getItem('bg_u')||'guest',tools=[],lastB='',lastT='',encMode='b64e';" +
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
             "function calc(){const v=parseFloat(cv.value);if(isNaN(v)){cr.textContent='Result: —';return;}const m=cuSel.value;cr.textContent='Result: '+(m==='mb_kb'?(v*1024).toFixed(0)+' KB':m==='gb_mb'?(v*1024).toFixed(0)+' MB':m==='km_mi'?(v*0.621371).toFixed(2)+' mi':((v*9/5)+32).toFixed(1)+' °F');}" +
+            "function runEnc(){const v=encIn.value;if(!v){encOut.textContent='Ready';return;}try{if(encMode==='b64e')encOut.textContent=btoa(unescape(encodeURIComponent(v)));else if(encMode==='b64d')encOut.textContent=decodeURIComponent(escape(atob(v.trim())));else encOut.textContent=Array.from(new TextEncoder().encode(v)).map(b=>b.toString(16).padStart(2,'0')).join(' ');}catch(e){encOut.textContent='Invalid input';}}" +
             "async function sendB(){if(!bm.value.trim())return;await fetch('_bluedb/bulletins',{method:'POST',body:JSON.stringify({id:'b_'+Date.now()+'_'+Math.floor(Math.random()*9999),author:cu,text:bm.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),updatedAt:Date.now()})});bm.value='';toast('Bulletin synced');ldT();}" +
             "async function pubTool(){if(!tn.value.trim()||!tc.value.trim()){toast('Enter name & code');return;}await fetch('_bluedb/tools',{method:'POST',body:JSON.stringify({id:'t_'+Date.now()+'_'+Math.floor(Math.random()*9999),name:tn.value.trim(),desc:td.value.trim()||'Shared Offline Tool',code:tc.value,owner:cu,deleted:false,updatedAt:Date.now()})});tn.value='';td.value='';tb.style.display='none';toast('Tool published to mesh');ldT();}" +
             "async function delTool(id){const x=tools.find(t=>t.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();await fetch('_bluedb/tools',{method:'POST',body:JSON.stringify(x)});toast('Tool removed');ldT();}" +
             "async function ldT(){const bRaw=await(await fetch('_bluedb/bulletins')).text();if(bRaw!==lastB){lastB=bRaw;const bs=JSON.parse(bRaw);bl.innerHTML=bs.slice().reverse().map(x=>`<div style='padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)'><b>@${esc(x.author)}</b> <small style='color:#8b949e'>${esc(x.time)}</small>: ${esc(x.text)}</div>`).join('')||'<div style=\"color:#8b949e\">No bulletins yet.</div>';}" +
             "const tRaw=await(await fetch('_bluedb/tools')).text();if(tRaw!==lastT){lastT=tRaw;tools=JSON.parse(tRaw);tl.innerHTML=tools.slice().reverse().filter(x=>!x.deleted).map(x=>`<div class='card'><div style='display:flex;justify-content:space-between;align-items:center'><div><b>${esc(x.name)}</b><div style='color:#8b949e;font-size:12px'>${esc(x.desc)} &bull; by @${esc(x.owner)}</div></div>${x.owner===cu?`<div class='pill r' style='padding:5px 12px;font-size:11px' onclick=\"delTool('${x.id}')\">Delete</div>`:''}</div><iframe sandbox='allow-scripts' srcdoc=\"${esc(x.code)}\"></iframe></div>`).join('');}}" +
-            "setInterval(ldT,2000);ldT();</script></body></html>";
+            "setInterval(ldT,1800);ldT();</script></body></html>";
 
         writeTextFile(new File(siteRoot, "index.html"), tubeHtml);
         writeTextFile(new File(siteRoot, "social.html"), socialHtml);
@@ -1043,13 +958,6 @@ public class MeshService extends Service {
         while ((n = is.read(buf)) != -1) b.write(buf, 0, n);
         is.close();
         return b.toByteArray();
-    }
-
-    private static byte[] concat(byte[] a, byte[] b) {
-        byte[] r = new byte[a.length + b.length];
-        System.arraycopy(a, 0, r, 0, a.length);
-        System.arraycopy(b, 0, r, a.length, b.length);
-        return r;
     }
 
     private static String esc(String s) {
