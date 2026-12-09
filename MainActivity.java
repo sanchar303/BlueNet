@@ -4,6 +4,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -37,7 +39,6 @@ public class MainActivity extends Activity {
             w.setNavigationBarColor(Color.parseColor("#05080f"));
         }
 
-        // Always start MeshService immediately so local HTTP server (127.0.0.1:8848) is live before WebView loads
         startOrPromoteMeshService();
 
         webView = new WebView(this);
@@ -46,6 +47,7 @@ public class MainActivity extends Activity {
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setAllowFileAccess(true);
+        ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
         ws.setMediaPlaybackRequiresUserGesture(false);
         webView.addJavascriptInterface(new BlueBridge(), "BlueBridge");
 
@@ -98,6 +100,26 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void openAppSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", getPackageName(), null));
+                    startActivity(i);
+                } catch (Exception ignored) {}
+            });
+        }
+
+        @JavascriptInterface
+        public void openLocationSettings() {
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                } catch (Exception ignored) {}
+            });
+        }
+
+        @JavascriptInterface
         public void enableBluetooth() {
             runOnUiThread(() -> {
                 try {
@@ -111,6 +133,18 @@ public class MainActivity extends Activity {
                         startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
                     } catch (Exception ignored) {}
                 }
+            });
+        }
+
+        @JavascriptInterface
+        public void copyText(String text) {
+            runOnUiThread(() -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("BlueNet Debug", text));
+                    }
+                } catch (Exception ignored) {}
             });
         }
 
