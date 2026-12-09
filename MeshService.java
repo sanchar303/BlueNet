@@ -57,7 +57,7 @@ public class MeshService extends Service {
 
     private final class IdleSocketGuard implements Closeable {
         private final BluetoothSocket sock;
-        private final long idleMs;
+        private volatile long idleMs;
         private final String tag;
         private volatile long lastActivityMs = System.currentTimeMillis();
         private final ScheduledFuture<?> task;
@@ -66,13 +66,18 @@ public class MeshService extends Service {
             this.sock = sock;
             this.idleMs = idleMs;
             this.tag = tag;
-            long period = Math.max(1000L, idleMs / 3L);
             this.task = socketWatchdog.scheduleAtFixedRate(() -> {
-                if ((System.currentTimeMillis() - lastActivityMs) > this.idleMs) {
-                    recordError(this.tag, "Socket idle timeout (" + this.idleMs + "ms)");
+                long limit = this.idleMs;
+                if ((System.currentTimeMillis() - lastActivityMs) > limit) {
+                    recordError(this.tag, "Socket timeout (" + limit + "ms)");
                     try { this.sock.close(); } catch (Exception ignored) {}
                 }
-            }, idleMs, period, TimeUnit.MILLISECONDS);
+            }, 1000L, 1000L, TimeUnit.MILLISECONDS);
+        }
+
+        void setTimeout(long newIdleMs) {
+            this.idleMs = newIdleMs;
+            touch();
         }
 
         void touch() {
@@ -97,6 +102,7 @@ public class MeshService extends Service {
     private final ReentrantLock dbLock = new ReentrantLock();
     private final ReentrantLock syncLock = new ReentrantLock();
     private final ReentrantLock advLock = new ReentrantLock();
+    private final ReentrantLock scanLock = new ReentrantLock();
     private final Semaphore notifyAck = new Semaphore(0);
 
     private final Map<String, PeerNode> peers = new ConcurrentHashMap<>();
@@ -216,7 +222,7 @@ public class MeshService extends Service {
 
         startBluetoothMesh();
 
-        // Watchdog loop: monitors radio, updates beacon on state changes, and runs anti-collision sync
+        // Watchdog loop: monitors radio, updates beacon only on actual state changes, and runs collision-free sync
         new Thread(() -> {
             while (true) {
                 try {
@@ -251,9 +257,9 @@ public class MeshService extends Service {
 
                     int myHash = computeStateFingerprint();
                     if (!isAdvertising || myHash != lastAdvertisedHash || myL2capPsm != lastAdvertisedPsm) {
-                        updateBeaconAdvertisement(myHash);
+                        updateBeaconAdvertisement(myHash, false);
                     }
-                    if (!isScanning) {
+                    if (!isScanning && !syncingNow) {
                         startBleScan();
                     }
 
@@ -263,9 +269,12 @@ public class MeshService extends Service {
                     for (PeerNode p : peers.values()) {
                         boolean peerDiffers = (p.stateHash != myHash) || missingLocal;
                         if (!peerDiffers) continue;
+                        // Ensure peer beacon is fresh so we never dial a rotated RPA or stale PSM
+                        if ((now - p.lastSeenMs) > 7000L) continue;
 
-                        boolean iAmInitiator = nodeId.compareTo(p.nodeId) < 0;
-                        long waitMs = iAmInitiator ? 1200L : 4200L;
+                        // Lower nodeId is Primary Initiator (800ms); higher nodeId stays in Server mode for 14s to avoid dual-master collision
+                        boolean iAmPrimaryInitiator = nodeId.compareTo(p.nodeId) < 0;
+                        long waitMs = iAmPrimaryInitiator ? 800L : 14000L;
                         if ((now - p.lastAttemptMs) > waitMs) {
                             shouldInitiate = true;
                             break;
@@ -273,7 +282,7 @@ public class MeshService extends Service {
                     }
 
                     if (shouldInitiate && !syncingNow) {
-                        triggerInstantSync();
+                        triggerInstantSync(false);
                     } else if (!syncingNow) {
                         if (peers.isEmpty()) {
                             syncStatus = "Scanning Mesh...";
@@ -320,7 +329,7 @@ public class MeshService extends Service {
     }
 
     private boolean isLocationReadyForBle() {
-        if (Build.VERSION.SDK_INT >= 31) return true; // Manifest sets neverForLocation on API 31+
+        if (Build.VERSION.SDK_INT >= 31) return true;
         try {
             LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
             if (lm == null) return true;
@@ -415,14 +424,9 @@ public class MeshService extends Service {
     private synchronized void stopBluetoothMesh() {
         meshRunning = false;
         isAdvertising = false;
-        isScanning = false;
         advState = "Stopped";
+        pauseBleScan();
         scanState = "Stopped";
-        try {
-            if (scanner != null && activeScanCallback != null && hasBlePermissions()) {
-                scanner.stopScan(activeScanCallback);
-            }
-        } catch (Exception ignored) {}
         try {
             if (advertiser != null && hasBlePermissions()) {
                 advertiser.stopAdvertising(advCallback);
@@ -441,6 +445,7 @@ public class MeshService extends Service {
             }
         } catch (Exception ignored) {}
         myL2capPsm = 0;
+        lastAdvertisedPsm = -1;
     }
 
     private synchronized void startBluetoothMesh() {
@@ -499,6 +504,13 @@ public class MeshService extends Service {
 
             // 2. Universal BLE GATT Server Fallback
             gattServer = bm.openGattServer(this, new BluetoothGattServerCallback() {
+                @Override
+                public void onConnectionStateChange(BluetoothDevice device, int status, int newState) {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        logEvent("GATT_SRV", "Incoming GATT client connected (" + device.getAddress() + ")");
+                    }
+                }
+
                 @Override
                 public void onMtuChanged(BluetoothDevice d, int mtu) {
                     peerMtu.put(d.getAddress(), mtu);
@@ -571,6 +583,7 @@ public class MeshService extends Service {
 
                     boolean isNew = !peers.containsKey(originId);
                     PeerNode p = peers.computeIfAbsent(originId, k -> new PeerNode());
+                    int prevPsm = p.l2capPsm;
                     p.nodeId = originId;
                     p.device = res.getDevice();
                     p.stateHash = remoteHash;
@@ -580,15 +593,17 @@ public class MeshService extends Service {
 
                     if (isNew) {
                         logEvent("MESH", "Discovered Peer #" + originId + " (RSSI " + p.rssi + "dBm, PSM=" + remotePsm + ", Hash=" + Integer.toHexString(remoteHash) + ")");
+                    } else if (prevPsm != remotePsm) {
+                        logEvent("MESH", "Peer #" + originId + " updated PSM " + prevPsm + " -> " + remotePsm);
                     }
 
                     int localHash = computeStateFingerprint();
                     boolean needsSync = (remoteHash != localHash) || hasMissingLocalAssets();
                     if (needsSync && !syncingNow) {
-                        boolean iAmInitiator = nodeId.compareTo(originId) < 0;
-                        long cooldown = iAmInitiator ? 1000L : 4200L;
+                        boolean iAmPrimaryInitiator = nodeId.compareTo(originId) < 0;
+                        long cooldown = iAmPrimaryInitiator ? 800L : 14000L;
                         if ((System.currentTimeMillis() - p.lastAttemptMs) > cooldown) {
-                            triggerInstantSync();
+                            triggerInstantSync(false);
                         }
                     }
                 }
@@ -603,7 +618,7 @@ public class MeshService extends Service {
             };
 
             meshRunning = true;
-            updateBeaconAdvertisement(computeStateFingerprint());
+            updateBeaconAdvertisement(computeStateFingerprint(), true);
             startBleScan();
             syncStatus = "Scanning Mesh...";
         } catch (SecurityException se) {
@@ -612,10 +627,15 @@ public class MeshService extends Service {
         }
     }
 
-    private void updateBeaconAdvertisement(int stateHash) {
+    // Only restarts BLE advertising when payload (stateHash/PSM) actually changes—prevents unnecessary BLE MAC (RPA) rotation
+    private void updateBeaconAdvertisement(int stateHash, boolean forceRestart) {
         if (advertiser == null || !hasBlePermissions()) return;
         advLock.lock();
         try {
+            if (!forceRestart && isAdvertising && stateHash == lastAdvertisedHash && myL2capPsm == lastAdvertisedPsm) {
+                return;
+            }
+
             byte[] idBytes = nodeId.getBytes(StandardCharsets.UTF_8);
             if (idBytes.length < 6) return;
 
@@ -656,7 +676,9 @@ public class MeshService extends Service {
 
     private void startBleScan() {
         if (scanner == null || activeScanCallback == null || !hasBlePermissions()) return;
+        scanLock.lock();
         try {
+            if (isScanning) return;
             ScanSettings ss = new ScanSettings.Builder()
                     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                     .build();
@@ -668,26 +690,34 @@ public class MeshService extends Service {
             isScanning = false;
             scanState = "Error";
             recordError("BLE_SCAN", String.valueOf(e.getMessage()));
+        } finally {
+            scanLock.unlock();
         }
     }
 
     private void pauseBleScan() {
         if (scanner == null || activeScanCallback == null || !hasBlePermissions()) return;
+        scanLock.lock();
         try {
+            if (!isScanning) return;
             scanner.stopScan(activeScanCallback);
             isScanning = false;
             scanState = "Paused (Transferring)";
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            isScanning = false;
+        } finally {
+            scanLock.unlock();
+        }
     }
 
-    private void triggerInstantSync() {
+    private void triggerInstantSync(boolean manualOverride) {
         if (syncingNow) return;
-        new Thread(this::syncAllPeersNow).start();
+        new Thread(() -> syncAllPeersNow(manualOverride)).start();
     }
 
     // --- Bidirectional L2CAP Session Server (DB Merge + Pull + Push in Single Connection) ---
     private void handleL2capSession(BluetoothSocket sock) {
-        try (BluetoothSocket s = sock; IdleSocketGuard guard = new IdleSocketGuard(s, 15000L, "L2CAP_SRV")) {
+        try (BluetoothSocket s = sock; IdleSocketGuard guard = new IdleSocketGuard(s, 20000L, "L2CAP_SRV")) {
             DataInputStream dis = new DataInputStream(new BufferedInputStream(s.getInputStream()));
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
 
@@ -790,34 +820,42 @@ public class MeshService extends Service {
             }
             lastSyncCompletedMs = System.currentTimeMillis();
             syncSuccessCount.incrementAndGet();
-            updateBeaconAdvertisement(computeStateFingerprint());
+            updateBeaconAdvertisement(computeStateFingerprint(), false);
         } catch (Exception e) {
             logEvent("L2CAP_SRV", "Session ended: " + e.getMessage());
         }
     }
 
     // --- Bidirectional Client Sync Engine ---
-    private void syncAllPeersNow() {
+    private void syncAllPeersNow(boolean manualOverride) {
         if (peers.isEmpty() || !hasBlePermissions()) return;
         if (!syncLock.tryLock()) return;
         syncingNow = true;
         boolean anySynced = false;
 
         pauseBleScan();
+        try { Thread.sleep(120); } catch (InterruptedException ignored) {}
 
         try {
             for (PeerNode p : new ArrayList<>(peers.values())) {
-                p.lastAttemptMs = System.currentTimeMillis();
+                long now = System.currentTimeMillis();
+                if (!manualOverride && (now - p.lastSeenMs) > 7000L) {
+                    continue;
+                }
+                p.lastAttemptMs = now;
+                int targetPsm = p.l2capPsm;
+                BluetoothDevice targetDev = p.device;
+
                 syncStatus = "Syncing #" + p.nodeId + "...";
-                logEvent("SYNC", "Connecting to Peer #" + p.nodeId + " (PSM=" + p.l2capPsm + ")...");
+                logEvent("SYNC", "Connecting to Peer #" + p.nodeId + " (PSM=" + targetPsm + ")...");
 
                 boolean ok = false;
-                if (Build.VERSION.SDK_INT >= 29 && p.l2capPsm > 0) {
-                    ok = syncPeerViaL2cap(p);
+                if (Build.VERSION.SDK_INT >= 29 && targetPsm > 0) {
+                    ok = syncPeerViaL2cap(p, targetDev, targetPsm);
                 }
                 if (!ok) {
                     logEvent("SYNC", "Falling back to GATT for Peer #" + p.nodeId);
-                    ok = syncPeerViaGatt(p);
+                    ok = syncPeerViaGatt(targetDev);
                 }
 
                 if (ok) {
@@ -836,7 +874,7 @@ public class MeshService extends Service {
             }
 
             int finalHash = computeStateFingerprint();
-            updateBeaconAdvertisement(finalHash);
+            updateBeaconAdvertisement(finalHash, false);
 
             if (anySynced) {
                 lastSyncCompletedMs = System.currentTimeMillis();
@@ -855,12 +893,14 @@ public class MeshService extends Service {
         }
     }
 
-    private boolean syncPeerViaL2cap(PeerNode p) {
-        if (Build.VERSION.SDK_INT < 29 || p.l2capPsm <= 0) return false;
-        try (BluetoothSocket sock = p.device.createInsecureL2capChannel(p.l2capPsm);
-             IdleSocketGuard guard = new IdleSocketGuard(sock, 15000L, "L2CAP")) {
+    private boolean syncPeerViaL2cap(PeerNode p, BluetoothDevice dev, int psm) {
+        if (Build.VERSION.SDK_INT < 29 || psm <= 0) return false;
+        try (BluetoothSocket sock = dev.createInsecureL2capChannel(psm);
+             IdleSocketGuard guard = new IdleSocketGuard(sock, 6500L, "L2CAP")) {
             sock.connect();
-            guard.touch();
+            // Connection established: expand idle timeout to 20s per chunk for large binary transfers
+            guard.setTimeout(20000L);
+
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
             DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
 
@@ -964,10 +1004,10 @@ public class MeshService extends Service {
         }
     }
 
-    private boolean syncPeerViaGatt(PeerNode p) {
+    private boolean syncPeerViaGatt(BluetoothDevice dev) {
         try {
             byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
-            byte[] resp = callPeerGatt(p.device, "POST", "/_mesh/sync", myBundle);
+            byte[] resp = callPeerGatt(dev, "POST", "/_mesh/sync", myBundle);
             if (resp == null || resp.length == 0) return false;
             String remoteJson = new String(resp, StandardCharsets.UTF_8);
             if (!remoteJson.startsWith("{")) return false;
@@ -978,7 +1018,7 @@ public class MeshService extends Service {
                 String[] parts = relPath.split("/", 2);
                 if (parts.length != 2) continue;
                 syncStatus = "Syncing " + parts[1];
-                byte[] data = callPeerGatt(p.device, "GET",
+                byte[] data = callPeerGatt(dev, "GET",
                         "/_mesh/file?folder=" + parts[0] + "&name=" + Uri.encode(parts[1]), new byte[0]);
                 if (data != null && data.length > 0) {
                     File dir = new File(siteRoot, parts[0]);
@@ -1090,7 +1130,7 @@ public class MeshService extends Service {
         if (path.equals("/_mesh/sync")) {
             if ("POST".equals(method) && body != null && body.length > 0) {
                 mergeMeshBundle(new String(body, StandardCharsets.UTF_8));
-                updateBeaconAdvertisement(computeStateFingerprint());
+                updateBeaconAdvertisement(computeStateFingerprint(), false);
             }
             return buildMeshBundle().getBytes(StandardCharsets.UTF_8);
         }
@@ -1140,8 +1180,10 @@ public class MeshService extends Service {
             public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
                 try {
                     if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                        g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                        g.requestMtu(512);
+                        // Brief settle delay prevents LL control PDU collision (status=19) on Samsung/Qualcomm BLE stacks
+                        socketWatchdog.schedule(() -> {
+                            try { g.requestMtu(512); } catch (SecurityException ignored) {}
+                        }, 150, TimeUnit.MILLISECONDS);
                     } else {
                         if (status != BluetoothGatt.GATT_SUCCESS) {
                             recordError("GATT", "Connect status=" + status);
@@ -1169,6 +1211,10 @@ public class MeshService extends Service {
                     try { g.disconnect(); } catch (SecurityException ignored) {}
                     return;
                 }
+                try {
+                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                } catch (SecurityException ignored) {}
+
                 BluetoothGattCharacteristic cResp = svc.getCharacteristic(RESP_UUID);
                 try {
                     g.setCharacteristicNotification(cResp, true);
@@ -1590,9 +1636,9 @@ public class MeshService extends Service {
                 if (!hasBlePermissions()) {
                     syncStatus = "Grant BLE Access";
                 } else {
-                    startBluetoothMesh();
-                    updateBeaconAdvertisement(computeStateFingerprint());
-                    triggerInstantSync();
+                    if (!meshRunning) startBluetoothMesh();
+                    updateBeaconAdvertisement(computeStateFingerprint(), false);
+                    triggerInstantSync(true);
                 }
                 sendJson(out, "{\"ok\":true}");
                 return;
@@ -1612,8 +1658,8 @@ public class MeshService extends Service {
                         dbLock.unlock();
                     }
                     logEvent("DB_WRITE", "Updated collection '" + col + "'");
-                    updateBeaconAdvertisement(computeStateFingerprint());
-                    triggerInstantSync();
+                    updateBeaconAdvertisement(computeStateFingerprint(), false);
+                    triggerInstantSync(false);
                     sendJson(out, "{\"ok\":true}");
                     return;
                 }
@@ -1875,122 +1921,4 @@ public class MeshService extends Service {
             "function extTag(n){if(!n||!n.includes('.'))return 'INFO';return n.split('.').pop().toUpperCase().slice(0,5);}" +
             "async function shareItem(){cu=localStorage.getItem('bg_u')||'guest';const f=ff.files[0];if(!f&&!ft.value.trim()&&!fn.value.trim()){toast('Add a file or info note');return;}vst.textContent='Publishing...';try{let stored='',orig='',mime='',sz=0;if(f){stored=Date.now()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');orig=f.name;mime=f.type||'application/octet-stream';sz=f.size;await fetch('/_upload?folder=vault&name='+encodeURIComponent(stored),{method:'POST',body:f});}await fetch('/_bluedb/files',{method:'POST',body:JSON.stringify({id:'f_'+Date.now()+'_'+Math.floor(Math.random()*9999),fileName:stored,displayName:orig,mimeType:mime,sizeBytes:sz,title:ft.value.trim()||orig||'Shared Info',note:fn.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()})});ft.value='';fn.value='';ff.value='';vst.textContent='';lastV='';toast('Published to all devices');ldV();}catch(e){vst.textContent='';toast('Share error: '+e.message);}}" +
             "function saveDl(id){const x=items.find(i=>i.id===id);if(!x||!x.fileName)return;if(!fileReadyMap[x.fileName]){toast('File still syncing from mesh...');return;}if(window.BlueBridge){toast(BlueBridge.saveToDownloads('vault',x.fileName,x.displayName||x.fileName,x.mimeType));}else{window.open('/vault/'+encodeURIComponent(x.fileName));}}" +
-            "async function delF(id){const x=items.find(i=>i.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();if(x.fileName)await fetch('/_delete_file',{method:'POST',body:'vault|'+x.fileName});await fetch('/_bluedb/files',{method:'POST',body:JSON.stringify(x)});lastV='';toast('Deleted');ldV();}" +
-            "function renderVault(){cu=localStorage.getItem('bg_u')||'guest';const q=(fSearch.value||'').toLowerCase().trim();const list=items.slice().reverse().filter(x=>!x.deleted&&(!q||(x.title+x.note+x.displayName+x.owner).toLowerCase().includes(q)));fl.innerHTML=list.map(x=>{const ok=!x.fileName||fileReadyMap[x.fileName];return `<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;gap:8px'><b style='font-size:15px'>${esc(x.title)}</b><span style='font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(88,166,255,.15);color:#79c0ff;font-family:monospace'>${extTag(x.displayName)} &bull; ${fmtSz(x.sizeBytes)}</span></div><div style='color:#8b949e;font-size:12px;margin-top:3px'>Shared by @${esc(x.owner)}</div>${x.note?`<p style='margin:10px 0;font-size:14px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(x.note)}</p>`:''}<div style='display:flex;gap:8px;margin-top:10px;flex-wrap:wrap'>${x.fileName?`<div class='pill ${ok?'g':'r'}' onclick=\"saveDl('${x.id}')\">${ok?('Save File ('+esc(x.displayName||x.fileName)+')'):'Syncing File...'}</div>`:''}${x.owner===cu?`<div class='pill r' onclick=\"delF('${x.id}')\">Delete</div>`:''}</div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No files or info shared yet.</div>';}" +
-            "async function ldV(){try{const raw=await(await fetch('/_bluedb/files')).text();let changed=(raw!==lastV);lastV=raw;items=JSON.parse(raw);for(const x of items){if(!x.deleted&&x.fileName&&!fileReadyMap[x.fileName]){const r=await(await fetch('/api/ready?folder=vault&name='+encodeURIComponent(x.fileName))).json();if(r.ready){fileReadyMap[x.fileName]=true;changed=true;}}}if(changed)renderVault();}catch(e){}}" +
-            "setInterval(ldV,1200);ldV();</script></body></html>";
-
-        // 4. BlueTools - Shared Utilities & Mini-App Studio (tools.html)
-        String toolsHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss + "textarea.code{font-family:monospace;font-size:12px}iframe{width:100%;height:340px;border:1px solid rgba(255,255,255,.12);border-radius:18px;background:#05080f;margin-top:10px}</style></head><body oncontextmenu='return false'>" + navHtml +
-            "<div class='card' style='margin-top:0'>" +
-            "<h3 style='margin:0 0 6px;font-size:16px'>Live Mesh Bulletin</h3>" +
-            "<div style='display:flex;gap:8px'><input id='bm' style='margin:0' placeholder='Broadcast live message to everyone...' onkeydown=\"if(event.key==='Enter')sendB()\"><div class='pill p' onclick='sendB()'>Post</div></div>" +
-            "<div id='bl' style='margin-top:8px;max-height:170px;overflow-y:auto;font-size:13px;user-select:text'></div>" +
-            "</div>" +
-            "<div class='card'>" +
-            "<h3 style='margin:0 0 6px;font-size:16px'>Offline Unit & Storage Calculator</h3>" +
-            "<div style='display:flex;gap:8px'><input id='cv' type='number' style='margin:0' placeholder='Enter value' oninput='calc()'><select id='cuSel' style='margin:0' onchange='calc()'><option value='mb_kb'>MB to KB</option><option value='gb_mb'>GB to MB</option><option value='km_mi'>KM to Miles</option><option value='c_f'>Celsius to Fahrenheit</option></select></div>" +
-            "<div id='cr' style='margin-top:8px;color:#56d364;font-weight:700;font-size:14px'>Result: —</div>" +
-            "</div>" +
-            "<div class='card'>" +
-            "<h3 style='margin:0 0 6px;font-size:16px'>Offline Text & Base64 Encoder</h3>" +
-            "<textarea id='encIn' rows='2' placeholder='Enter text to encode/decode...' oninput='runEnc()'></textarea>" +
-            "<div style='display:flex;gap:6px;flex-wrap:wrap'><div class='pill' onclick=\"encMode='b64e';runEnc()\">Base64 Encode</div><div class='pill' onclick=\"encMode='b64d';runEnc()\">Base64 Decode</div><div class='pill' onclick=\"encMode='hex';runEnc()\">Hex</div></div>" +
-            "<div id='encOut' style='margin-top:8px;padding:10px;border-radius:14px;background:#090e19;border:1px solid #28344b;font-family:monospace;font-size:12px;word-break:break-all;user-select:text;color:#a5d6ff'>Ready</div>" +
-            "</div>" +
-            "<div class='card'>" +
-            "<div style='display:flex;justify-content:space-between;align-items:center' onclick=\"tb.style.display=tb.style.display==='none'?'block':'none'\">" +
-            "<b style='font-size:14px'>+ Publish Custom Tool to All Phones</b><span class='pill p' style='padding:5px 12px;font-size:11px'>Build Tool</span></div>" +
-            "<div id='tb' style='display:none;margin-top:10px'>" +
-            "<input id='tn' placeholder='Tool Name (e.g. Offline Counter)'>" +
-            "<input id='td' placeholder='Short Description'>" +
-            "<textarea id='tc' class='code' rows='6' placeholder='HTML/JS code...'></textarea>" +
-            "<div class='pill p' style='margin-top:4px' onclick='pubTool()'>Sync Tool to Everyone</div>" +
-            "</div></div>" +
-            "<div id='tl'></div><div id='toast' class='toast'></div>" +
-            "<script>t_tools.className='pill active-p';" + statusJs +
-            "tc.value='<!DOCTYPE html><html><body style=\"background:#05080f;color:#fff;font-family:sans-serif;padding:14px\"><h3>Tap Counter</h3><button onclick=\"n.textContent=+n.textContent+1\" style=\"padding:12px 24px;border-radius:99px;background:#58a6ff;border:0;font-weight:700\">Count: <span id=\"n\">0</span></button></body></html>';" +
-            "let cu=localStorage.getItem('bg_u')||'guest',tools=[],lastB='',lastT='',encMode='b64e';" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
-            "function calc(){const v=parseFloat(cv.value);if(isNaN(v)){cr.textContent='Result: —';return;}const m=cuSel.value;cr.textContent='Result: '+(m==='mb_kb'?(v*1024).toFixed(0)+' KB':m==='gb_mb'?(v*1024).toFixed(0)+' MB':m==='km_mi'?(v*0.621371).toFixed(2)+' mi':((v*9/5)+32).toFixed(1)+' °F');}" +
-            "function runEnc(){const v=encIn.value;if(!v){encOut.textContent='Ready';return;}try{if(encMode==='b64e')encOut.textContent=btoa(unescape(encodeURIComponent(v)));else if(encMode==='b64d')encOut.textContent=decodeURIComponent(escape(atob(v.trim())));else encOut.textContent=Array.from(new TextEncoder().encode(v)).map(b=>b.toString(16).padStart(2,'0')).join(' ');}catch(e){encOut.textContent='Invalid input';}}" +
-            "async function sendB(){cu=localStorage.getItem('bg_u')||'guest';if(!bm.value.trim())return;await fetch('/_bluedb/bulletins',{method:'POST',body:JSON.stringify({id:'b_'+Date.now()+'_'+Math.floor(Math.random()*9999),author:cu,text:bm.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),updatedAt:Date.now()})});bm.value='';lastB='';toast('Bulletin synced');ldT();}" +
-            "async function pubTool(){cu=localStorage.getItem('bg_u')||'guest';if(!tn.value.trim()||!tc.value.trim()){toast('Enter name & code');return;}await fetch('/_bluedb/tools',{method:'POST',body:JSON.stringify({id:'t_'+Date.now()+'_'+Math.floor(Math.random()*9999),name:tn.value.trim(),desc:td.value.trim()||'Shared Offline Tool',code:tc.value,owner:cu,deleted:false,updatedAt:Date.now()})});tn.value='';td.value='';tb.style.display='none';lastT='';toast('Tool published to mesh');ldT();}" +
-            "async function delTool(id){const x=tools.find(t=>t.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();await fetch('/_bluedb/tools',{method:'POST',body:JSON.stringify(x)});lastT='';toast('Tool removed');ldT();}" +
-            "async function ldT(){try{cu=localStorage.getItem('bg_u')||'guest';const bRaw=await(await fetch('/_bluedb/bulletins')).text();if(bRaw!==lastB){lastB=bRaw;const bs=JSON.parse(bRaw);bl.innerHTML=bs.slice().reverse().map(x=>`<div style='padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)'><b>@${esc(x.author)}</b> <small style='color:#8b949e'>${esc(x.time)}</small>: ${esc(x.text)}</div>`).join('')||'<div style=\"color:#8b949e\">No bulletins yet.</div>';}" +
-            "const tRaw=await(await fetch('/_bluedb/tools')).text();if(tRaw!==lastT){lastT=tRaw;tools=JSON.parse(tRaw);tl.innerHTML=tools.slice().reverse().filter(x=>!x.deleted).map(x=>`<div class='card'><div style='display:flex;justify-content:space-between;align-items:center'><div><b>${esc(x.name)}</b><div style='color:#8b949e;font-size:12px'>${esc(x.desc)} &bull; by @${esc(x.owner)}</div></div>${x.owner===cu?`<div class='pill r' style='padding:5px 12px;font-size:11px' onclick=\"delTool('${x.id}')\">Delete</div>`:''}</div><iframe sandbox='allow-scripts' srcdoc=\"${esc(x.code)}\"></iframe></div>`).join('');}}catch(e){}}" +
-            "setInterval(ldT,1200);ldT();</script></body></html>";
-
-        // 5. Developer Debug & Live Mesh Inspector (debug.html)
-        String debugHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss +
-            ".kv{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:12.5px}" +
-            ".kv span:last-child{font-family:monospace;font-weight:700;color:#a5d6ff;text-align:right}" +
-            ".logbox{background:#060911;border:1px solid #22304a;border-radius:16px;padding:10px;max-height:290px;overflow-y:auto;font-family:monospace;font-size:11.5px;line-height:1.45;user-select:text;color:#c9d1d9}" +
-            "</style></head><body oncontextmenu='return false'>" + navHtml +
-            "<div class='card' style='margin-top:0'>" +
-            "<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px'>" +
-            "<h3 style='margin:0;font-size:16px'>Developer Mesh Diagnostics</h3>" +
-            "<div style='display:flex;gap:6px;flex-wrap:wrap'>" +
-            "<div class='pill g' style='padding:6px 11px;font-size:11px' onclick=\"fetch('/api/sync',{method:'POST'});toast('Force sync triggered')\">Force Sync</div>" +
-            "<div class='pill' style='padding:6px 11px;font-size:11px' onclick=\"fetch('/api/radio/restart',{method:'POST'});toast('Restarting BLE radio')\">Restart Radio</div>" +
-            "<div class='pill p' style='padding:6px 11px;font-size:11px' onclick='copyReport()'>Copy Report</div>" +
-            "</div></div>" +
-            "<div id='sysGrid'></div>" +
-            "</div>" +
-            "<div class='card'>" +
-            "<h3 style='margin:0 0 8px;font-size:15px'>Discovered Mesh Peers</h3>" +
-            "<div id='peerBox' style='font-size:12.5px;color:#8b949e'>Scanning for nearby BlueNet devices...</div>" +
-            "</div>" +
-            "<div class='card'>" +
-            "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px'>" +
-            "<h3 style='margin:0;font-size:15px'>Live Radio & Sync Event Log</h3>" +
-            "<div class='pill r' style='padding:4px 10px;font-size:11px' onclick=\"fetch('/api/logs/clear',{method:'POST'});ldDbg()\">Clear</div>" +
-            "</div>" +
-            "<div id='logBox' class='logbox'>Loading logs...</div>" +
-            "</div><div id='toast' class='toast'></div>" +
-            "<script>t_dbg.className='pill active-y';" + statusJs +
-            "let lastDbgJson='';" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
-            "function copyReport(){if(!lastDbgJson)return;if(window.BlueBridge){BlueBridge.copyText(lastDbgJson);toast('Debug report copied to clipboard');}else{navigator.clipboard&&navigator.clipboard.writeText(lastDbgJson);toast('Copied');}}" +
-            "async function ldDbg(){try{const raw=await(await fetch('/api/debug')).text();lastDbgJson=raw;const d=JSON.parse(raw);const ok=(b)=>b?'<span style=\"color:#56d364\">OK</span>':'<span style=\"color:#ff7b72\">OFF / MISSING</span>';" +
-            "sysGrid.innerHTML=`" +
-            "<div class='kv'><span>Node ID / State Hash</span><span>#${esc(d.nodeId)} \u2022 ${esc(d.stateHash)}</span></div>" +
-            "<div class='kv'><span>Device / Android SDK</span><span>${esc(d.deviceModel)} (API ${d.sdkInt})</span></div>" +
-            "<div class='kv'><span>Bluetooth / Perms / Loc</span><span>${ok(d.btOn)} / ${ok(d.permsOk)} / ${ok(d.locOk)}</span></div>" +
-            "<div class='kv'><span>BLE Advertiser</span><span>${esc(d.advState)}</span></div>" +
-            "<div class='kv'><span>BLE Scanner</span><span>${esc(d.scanState)}</span></div>" +
-            "<div class='kv'><span>Transport Server</span><span>${d.psm>0?('L2CAP PSM '+d.psm+' + GATT'):'GATT Only (PSM 0)'}</span></div>" +
-            "<div class='kv'><span>BLE Packets / BlueNet Beacons</span><span>${d.packetsSeen} / ${d.beaconsSeen}</span></div>" +
-            "<div class='kv'><span>Sync Success / Fail</span><span>${d.syncOkCount} OK / ${d.syncFailCount} Fail</span></div>" +
-            "<div class='kv'><span>DB Records (U/P/V/F/B/T)</span><span>${d.dbCounts.users}/${d.dbCounts.posts}/${d.dbCounts.videos}/${d.dbCounts.files}/${d.dbCounts.bulletins}/${d.dbCounts.tools}</span></div>" +
-            "<div class='kv'><span>Queued Missing Files</span><span>${d.missingAssets.length?esc(d.missingAssets.join(', ')):'None (0)'}</span></div>" +
-            "${d.lastError?`<div class='kv'><span>Last Error</span><span style='color:#ff7b72'>${esc(d.lastError)}</span></div>`:''}`;" +
-            "peerBox.innerHTML=d.peers.length?d.peers.map(p=>`<div style='padding:8px 0;border-bottom:1px solid rgba(255,255,255,.06);user-select:text'><b>Peer #${esc(p.nodeId)}</b> &bull; RSSI ${p.rssi}dBm &bull; ${p.psm>0?'L2CAP PSM '+p.psm:'GATT'}<br><span style='font-family:monospace;font-size:11px;color:#a5d6ff'>Hash=${esc(p.hash)} (Local=${esc(d.stateHash)}) &bull; Seen ${p.ageSec}s ago &bull; ${esc(p.lastResult)}</span></div>`).join(''):'No BlueNet peers detected yet. Make sure both phones have Bluetooth ON and are within range.';" +
-            "logBox.innerHTML=d.logs.map(l=>`<div style='padding:2px 0;border-bottom:1px solid rgba(255,255,255,.03)'>${esc(l)}</div>`).join('')||'No log events yet.';" +
-            "}catch(e){}}" +
-            "setInterval(ldDbg,1000);ldDbg();</script></body></html>";
-
-        writeTextFile(new File(siteRoot, "index.html"), tubeHtml);
-        writeTextFile(new File(siteRoot, "social.html"), socialHtml);
-        writeTextFile(new File(siteRoot, "vault.html"), vaultHtml);
-        writeTextFile(new File(siteRoot, "tools.html"), toolsHtml);
-        writeTextFile(new File(siteRoot, "debug.html"), debugHtml);
-    }
-
-    private static void writeTextFile(File f, String content) {
-        try (FileOutputStream fos = new FileOutputStream(f)) {
-            fos.write(content.getBytes(StandardCharsets.UTF_8));
-        } catch (IOException ignored) {}
-    }
-
-    private static byte[] readBytes(InputStream is) throws IOException {
-        ByteArrayOutputStream b = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = is.read(buf)) != -1) b.write(buf, 0, n);
-        is.close();
-        return b.toByteArray();
-    }
-}
+            "async function delF(id){const x=items.find(i=>i.id===id);if(!x||x.owner!==cu)return;x
