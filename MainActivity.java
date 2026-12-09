@@ -243,7 +243,7 @@ public class MainActivity extends Activity {
                 if (safeStored.isEmpty() || "..".equals(safeStored) || ".".equals(safeStored)) return "Invalid file name";
                 if (Build.VERSION.SDK_INT <= 28
                         && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                    runOnUiThread(() -> requestPermissions(
+                    runOnUiThread(() -> MainActivity.this.requestPermissions(
                             new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_STORAGE_PERMISSION));
                     return "Storage permission required. Grant it, then tap Save again.";
                 }
