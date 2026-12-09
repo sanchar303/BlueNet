@@ -20,16 +20,45 @@ jobs:
 
       - name: Compile and Sign BlueNet.apk
         run: |
+          set -e
           BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
           PLATFORM=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -n 1)
           mkdir -p src/com/bluenet/mesh obj res/drawable
           cp MainActivity.java MeshService.java src/com/bluenet/mesh/
-          cp favicon.png res/drawable/favicon.png
+
+          if [ -f "favicon.png" ]; then
+            if command -v convert >/dev/null 2>&1; then
+              convert favicon.png -resize 192x192 PNG32:res/drawable/favicon.png
+            else
+              cp favicon.png res/drawable/favicon.png
+            fi
+          else
+            python3 -c '
+          import struct, zlib
+          w = h = 96
+          rows = []
+          for y in range(h):
+              row = bytearray([0])
+              for x in range(w):
+                  dx, dy = x - w/2 + 0.5, y - h/2 + 0.5
+                  if dx*dx + dy*dy <= (w/2 - 2)**2:
+                      row += bytes([24, 119, 242, 255])
+                  else:
+                      row += bytes([0, 0, 0, 0])
+              rows.append(bytes(row))
+          raw = b"".join(rows)
+          def chunk(t, d):
+              return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+          open("res/drawable/favicon.png", "wb").write(png)
+          '
+          fi
+
           "$BUILD_TOOLS/aapt2" compile --dir res -o res.zip
-          "$BUILD_TOOLS/aapt2" link -o unsigned.apk -I "$PLATFORM/android.jar" --manifest AndroidManifest.xml res.zip
+          "$BUILD_TOOLS/aapt2" link -o unsigned.apk -I "$PLATFORM/android.jar" --manifest AndroidManifest.xml --java src res.zip
           javac --release 8 -classpath "$PLATFORM/android.jar" -d obj src/com/bluenet/mesh/*.java
           "$BUILD_TOOLS/d8" --lib "$PLATFORM/android.jar" --output . obj/com/bluenet/mesh/*.class
-          zip -uj unsigned.apk classes.dex
+          zip -uj unsigned.apk classes*.dex
           "$BUILD_TOOLS/zipalign" -f -p 4 unsigned.apk aligned.apk
           keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=BlueNet,O=Mesh,C=NP"
           "$BUILD_TOOLS/apksigner" sign --ks debug.keystore --ks-pass pass:android --out BlueNet.apk aligned.apk
