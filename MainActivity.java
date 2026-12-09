@@ -2,7 +2,10 @@ package com.bluenet.mesh;
 
 import android.Manifest;
 import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -11,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.*;
@@ -33,6 +37,9 @@ public class MainActivity extends Activity {
             w.setNavigationBarColor(Color.parseColor("#05080f"));
         }
 
+        // Always start MeshService immediately so local HTTP server (127.0.0.1:8848) is live before WebView loads
+        startOrPromoteMeshService();
+
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#05080f"));
         WebSettings ws = webView.getSettings();
@@ -42,7 +49,14 @@ public class MainActivity extends Activity {
         ws.setMediaPlaybackRequiresUserGesture(false);
         webView.addJavascriptInterface(new BlueBridge(), "BlueBridge");
 
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    view.postDelayed(() -> view.loadUrl("http://127.0.0.1:8848/"), 250);
+                }
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
@@ -59,22 +73,56 @@ public class MainActivity extends Activity {
         });
         setContentView(webView);
 
-        if (hasBlePermissions()) {
-            startMeshService();
-        } else {
+        if (!hasBlePermissions()) {
             requestRuntimePermissions();
         }
-        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8848/"), 200);
+        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8848/"), 150);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        startOrPromoteMeshService();
     }
 
     public class BlueBridge {
+        @JavascriptInterface
+        public void requestPermissions() {
+            runOnUiThread(() -> {
+                if (!hasBlePermissions()) {
+                    requestRuntimePermissions();
+                } else {
+                    startOrPromoteMeshService();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void enableBluetooth() {
+            runOnUiThread(() -> {
+                try {
+                    BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+                    BluetoothAdapter ad = (bm != null) ? bm.getAdapter() : null;
+                    if (ad != null && !ad.isEnabled()) {
+                        startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 303);
+                    }
+                } catch (Exception e) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+                    } catch (Exception ignored) {}
+                }
+            });
+        }
+
         @JavascriptInterface
         public String saveToDownloads(String folder, String storedName, String displayName, String mimeType) {
             try {
                 String safeFolder = folder.replaceAll("[^a-zA-Z0-9_-]", "");
                 String safeStored = new File(storedName).getName();
                 File src = new File(new File(new File(getFilesDir(), "BlueNet_Sites"), safeFolder), safeStored);
-                if (!src.exists() || !src.isFile()) return "File still syncing from mesh";
+                if (!src.exists() || !src.isFile() || src.length() == 0) {
+                    return "File still syncing from mesh";
+                }
 
                 String outName = new File(displayName == null || displayName.trim().isEmpty() ? safeStored : displayName).getName();
                 String mime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/octet-stream" : mimeType;
@@ -106,7 +154,7 @@ public class MainActivity extends Activity {
 
     private static void copyStream(InputStream in, OutputStream out) throws IOException {
         if (out == null) return;
-        byte[] buf = new byte[16384];
+        byte[] buf = new byte[32768];
         int n;
         while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
     }
@@ -120,13 +168,17 @@ public class MainActivity extends Activity {
         return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void startMeshService() {
+    private void startOrPromoteMeshService() {
         Intent svc = new Intent(this, MeshService.class);
         svc.setAction("START_MESH");
-        if (Build.VERSION.SDK_INT >= 26) {
-            startForegroundService(svc);
-        } else {
-            startService(svc);
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && hasBlePermissions()) {
+                startForegroundService(svc);
+            } else {
+                startService(svc);
+            }
+        } catch (Exception ignored) {
+            try { startService(svc); } catch (Exception ignored2) {}
         }
     }
 
@@ -146,12 +198,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
-        if (hasBlePermissions()) {
-            startMeshService();
-        }
-        if (webView != null) {
-            webView.reload();
-        }
+        startOrPromoteMeshService();
     }
 
     @Override
@@ -159,6 +206,8 @@ public class MainActivity extends Activity {
         if (req == 202 && fileCallback != null) {
             fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
             fileCallback = null;
+        } else if (req == 303) {
+            startOrPromoteMeshService();
         }
     }
 
