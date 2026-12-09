@@ -29,12 +29,12 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 21) {
             Window w = getWindow();
             w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            w.setStatusBarColor(Color.parseColor("#070b12"));
-            w.setNavigationBarColor(Color.parseColor("#070b12"));
+            w.setStatusBarColor(Color.parseColor("#05080f"));
+            w.setNavigationBarColor(Color.parseColor("#05080f"));
         }
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#070b12"));
+        webView.setBackgroundColor(Color.parseColor("#05080f"));
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
@@ -64,7 +64,7 @@ public class MainActivity extends Activity {
         } else {
             requestRuntimePermissions();
         }
-        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8848/"), 250);
+        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8848/"), 200);
     }
 
     public class BlueBridge {
@@ -106,7 +106,7 @@ public class MainActivity extends Activity {
 
     private static void copyStream(InputStream in, OutputStream out) throws IOException {
         if (out == null) return;
-        byte[] buf = new byte[8192];
+        byte[] buf = new byte[16384];
         int n;
         while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
     }
