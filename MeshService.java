@@ -291,7 +291,6 @@ public class MeshService extends Service {
                     boolean shouldInitiate = false;
 
                     for (PeerNode p : peers.values()) {
-                        // Only dial peers whose beacon was heard within the last 6 seconds (fresh RPA)
                         if ((now - p.lastSeenMs) > 6000L) continue;
                         boolean peerDiffers = (p.stateHash != myHash) || missingLocal;
                         if (!peerDiffers) continue;
@@ -749,7 +748,7 @@ public class MeshService extends Service {
 
             AdvertiseSettings as = new AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.TX_POWER_HIGH)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                     .setConnectable(true)
                     .build();
 
@@ -1762,7 +1761,6 @@ public class MeshService extends Service {
                     }
                     logEvent("DB_WRITE", "Updated collection '" + col + "'");
                     updateBeaconAdvertisement(computeStateFingerprint());
-                    // Respect initiator tie-breaker so both phones never dial simultaneously on DB write
                     triggerInstantSync(false);
                     sendJson(out, "{\"ok\":true}");
                     return;
