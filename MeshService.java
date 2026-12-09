@@ -45,7 +45,7 @@ public class MeshService extends Service {
         volatile int l2capPsm;
         volatile int rssi;
         volatile long lastSeenMs;
-        volatile long lastAttemptMs;
+        volatile long lastAttemptMs = System.currentTimeMillis();
         volatile long lastSuccessMs;
         volatile String lastResult = "Discovered";
     }
@@ -69,13 +69,13 @@ public class MeshService extends Service {
             this.idleMs = idleMs;
             this.tag = tag;
             this.logTimeout = logTimeout;
-            long period = Math.max(600L, idleMs / 3L);
+            long period = Math.max(500L, idleMs / 3L);
             this.task = socketWatchdog.scheduleAtFixedRate(() -> {
                 if ((System.currentTimeMillis() - lastActivityMs) > this.idleMs) {
                     if (this.logTimeout) {
                         recordError(this.tag, "Socket idle timeout (" + this.idleMs + "ms)");
                     } else {
-                        logEvent(this.tag, "Connect timeout (" + this.idleMs + "ms), waiting for fresh beacon");
+                        logEvent(this.tag, "Handshake timeout (" + this.idleMs + "ms), switching to GATT");
                     }
                     try { this.sock.close(); } catch (Exception ignored) {}
                 }
@@ -296,7 +296,7 @@ public class MeshService extends Service {
                         if (!peerDiffers) continue;
 
                         boolean iAmInitiator = nodeId.compareTo(p.nodeId) < 0;
-                        long waitMs = iAmInitiator ? 1000L : 6500L;
+                        long waitMs = iAmInitiator ? 600L : 12000L;
                         if ((now - p.lastAttemptMs) > waitMs) {
                             shouldInitiate = true;
                             break;
@@ -641,7 +641,7 @@ public class MeshService extends Service {
                     boolean needsSync = (remoteHash != localHash) || hasMissingLocalAssets();
                     if (needsSync && !syncingNow) {
                         boolean iAmInitiator = nodeId.compareTo(originId) < 0;
-                        long cooldown = iAmInitiator ? 1000L : 6500L;
+                        long cooldown = iAmInitiator ? 600L : 12000L;
                         if ((System.currentTimeMillis() - p.lastAttemptMs) > cooldown) {
                             triggerInstantSync(false);
                         }
@@ -696,7 +696,6 @@ public class MeshService extends Service {
             lastAdvertisedHash = stateHash;
             lastAdvertisedPsm = myL2capPsm;
 
-            // API 26+: update advertising payload in-place without stopping advertising (prevents RPA MAC rotation)
             if (Build.VERSION.SDK_INT >= 26) {
                 if (isAdvertising && activeAdvSet != null) {
                     ((AdvertisingSet) activeAdvSet).setAdvertisingData(ad);
@@ -805,6 +804,11 @@ public class MeshService extends Service {
              IdleSocketGuard guard = new IdleSocketGuard(s, 15000L, "L2CAP_SRV", true)) {
             DataInputStream dis = new DataInputStream(new BufferedInputStream(s.getInputStream()));
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
+
+            // Immediate 0xAA ready byte so the client knows L2CAP CoC is live
+            dos.writeByte(0xAA);
+            dos.flush();
+            guard.touch();
 
             while (true) {
                 int cmd;
@@ -931,7 +935,7 @@ public class MeshService extends Service {
                 }
                 if (!forceAllRoles) {
                     boolean iAmInitiator = nodeId.compareTo(p.nodeId) < 0;
-                    long minWait = iAmInitiator ? 900L : 6500L;
+                    long minWait = iAmInitiator ? 600L : 12000L;
                     if ((now - p.lastAttemptMs) < minWait) continue;
                     if (p.stateHash == myHash && !missingLocal) continue;
                 }
@@ -948,7 +952,7 @@ public class MeshService extends Service {
                 }
                 if (!ok) {
                     if (triedL2cap) {
-                        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                        try { Thread.sleep(350); } catch (InterruptedException ignored) {}
                     }
                     logEvent("SYNC", "Falling back to GATT for Peer #" + p.nodeId);
                     ok = syncPeerViaGatt(p);
@@ -991,14 +995,19 @@ public class MeshService extends Service {
     private boolean syncPeerViaL2cap(PeerNode p) {
         if (Build.VERSION.SDK_INT < 29 || p.l2capPsm <= 0) return false;
         try (BluetoothSocket sock = p.device.createInsecureL2capChannel(p.l2capPsm)) {
-            try (IdleSocketGuard connectGuard = new IdleSocketGuard(sock, 4000L, "L2CAP_CONN", false)) {
+            DataOutputStream dos;
+            DataInputStream dis;
+
+            try (IdleSocketGuard handshakeGuard = new IdleSocketGuard(sock, 3000L, "L2CAP_CONN", false)) {
                 sock.connect();
+                handshakeGuard.touch();
+                dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
+                dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
+                int ack = dis.readUnsignedByte();
+                if (ack != 0xAA) return false;
             }
 
             try (IdleSocketGuard ioGuard = new IdleSocketGuard(sock, 15000L, "L2CAP", true)) {
-                DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream()));
-                DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
-
                 byte[] myBundle = buildMeshBundle().getBytes(StandardCharsets.UTF_8);
                 dos.writeByte(1);
                 dos.writeUTF(nodeId);
@@ -1092,7 +1101,7 @@ public class MeshService extends Service {
                 return true;
             }
         } catch (Exception e) {
-            recordError("L2CAP", "PSM " + p.l2capPsm + ": " + formatEx(e));
+            logEvent("L2CAP", "PSM " + p.l2capPsm + " skipped: " + formatEx(e));
             return false;
         }
     }
@@ -1138,7 +1147,7 @@ public class MeshService extends Service {
     private byte[] callPeerGattWithRetry(PeerNode p, String method, String path, byte[] body) {
         byte[] res = callPeerGatt(p.device, method, path, body);
         if (res != null && res.length > 0) return res;
-        try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
         return callPeerGatt(p.device, method, path, body);
     }
 
@@ -1231,6 +1240,7 @@ public class MeshService extends Service {
             if ("POST".equals(method) && body != null && body.length > 0) {
                 mergeMeshBundle(new String(body, StandardCharsets.UTF_8));
                 updateBeaconAdvertisement(computeStateFingerprint());
+                logEvent("GATT_SRV", "Merged DB via GATT (" + body.length + "B rx)");
             }
             return buildMeshBundle().getBytes(StandardCharsets.UTF_8);
         }
@@ -1281,8 +1291,6 @@ public class MeshService extends Service {
             public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
                 try {
                     if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                        refreshGattCache(g);
-                        g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
                         g.requestMtu(512);
                     } else {
                         if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -1298,10 +1306,11 @@ public class MeshService extends Service {
 
             @Override
             public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
-                chunkSz[0] = Math.max(8, Math.min(480, mtu - 16));
-                socketWatchdog.schedule(() -> {
-                    try { g.discoverServices(); } catch (SecurityException ignored) {}
-                }, 250, TimeUnit.MILLISECONDS);
+                chunkSz[0] = (status == BluetoothGatt.GATT_SUCCESS) ? Math.max(8, Math.min(480, mtu - 16)) : 18;
+                try {
+                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                    g.discoverServices();
+                } catch (SecurityException ignored) {}
             }
 
             @Override
@@ -1389,12 +1398,13 @@ public class MeshService extends Service {
             } else {
                 gatt = dev.connectGatt(this, false, cb);
             }
-            return future.get(18, TimeUnit.SECONDS);
+            return future.get(14, TimeUnit.SECONDS);
         } catch (Exception e) {
+            return new byte[0];
+        } finally {
             if (gatt != null) {
                 try { gatt.disconnect(); gatt.close(); } catch (SecurityException ignored) {}
             }
-            return new byte[0];
         }
     }
 
