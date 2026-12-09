@@ -1,13 +1,15 @@
 package com.bluenet.mesh;
 
+import android.Manifest;
 import android.app.*;
 import android.bluetooth.*;
 import android.bluetooth.le.*;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
-import android.net.Uri;
 import java.io.*;
 import java.net.*;
 import java.nio.*;
@@ -66,7 +68,6 @@ public class MeshService extends Service {
         new File(siteRoot, "_db").mkdirs();
         initIdentity();
         ensureDefaultSites();
-        startForegroundNotification("Starting Bluetooth Mesh...");
         startLocalHttpServer();
         startBluetoothMesh();
     }
@@ -85,27 +86,33 @@ public class MeshService extends Service {
     }
 
     private void startForegroundNotification(String status) {
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= 26 && nm != null) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "BlueNet Mesh Service", NotificationManager.IMPORTANCE_LOW);
-            ch.setShowBadge(false);
-            nm.createNotificationChannel(ch);
-        }
-        Intent openIntent = new Intent(this, MainActivity.class);
-        PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent,
-                Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+        try {
+            if (Build.VERSION.SDK_INT >= 31 &&
+                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (Build.VERSION.SDK_INT >= 26 && nm != null) {
+                NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "BlueNet Mesh Service", NotificationManager.IMPORTANCE_LOW);
+                ch.setShowBadge(false);
+                nm.createNotificationChannel(ch);
+            }
+            Intent openIntent = new Intent(this, MainActivity.class);
+            PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent,
+                    Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
 
-        Notification.Builder nb = (Build.VERSION.SDK_INT >= 26)
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this);
+            Notification.Builder nb = (Build.VERSION.SDK_INT >= 26)
+                    ? new Notification.Builder(this, CHANNEL_ID)
+                    : new Notification.Builder(this);
 
-        Notification notif = nb.setContentTitle("BlueNet • " + localDomain)
-                .setContentText(status)
-                .setSmallIcon(R.drawable.favicon)
-                .setContentIntent(pi)
-                .setOngoing(true)
-                .build();
-        startForeground(NOTIF_ID, notif);
+            Notification notif = nb.setContentTitle("BlueNet • " + localDomain)
+                    .setContentText(status)
+                    .setSmallIcon(R.drawable.favicon)
+                    .setContentIntent(pi)
+                    .setOngoing(true)
+                    .build();
+            startForeground(NOTIF_ID, notif);
+        } catch (Exception ignored) {}
     }
 
     private void initIdentity() {
@@ -239,7 +246,6 @@ public class MeshService extends Service {
             bleRunning = true;
             startForegroundNotification("Mesh Online • Scanning for peers");
         } catch (SecurityException e) {
-            startForegroundNotification("Grant Bluetooth permissions to connect");
             return;
         }
 
@@ -274,7 +280,7 @@ public class MeshService extends Service {
 
         AdvertiseSettings as = new AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setTxPowerLevel(AdvertiseSettings.TX_POWER_HIGH)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                 .setConnectable(true).build();
         AdvertiseData ad = new AdvertiseData.Builder().addManufacturerData(COMPANY_ID, buf.array()).build();
         try { advertiser.stopAdvertising(advCallback); } catch (Exception ignored) {}
@@ -437,7 +443,6 @@ public class MeshService extends Service {
         }
     }
 
-    // --- Shared Mesh CRDT Database Merge ---
     private List<String> extractJsonObjects(String arrJson) {
         List<String> list = new ArrayList<>();
         if (arrJson == null) return list;
@@ -762,7 +767,6 @@ public class MeshService extends Service {
         String toastJs =
             "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',2400);}";
 
-        // 1. Mesh Hub & .blue Browser (index.html)
         String indexHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss + "</style></head><body oncontextmenu='return false'>" +
             "<div class='nav'>" +
@@ -802,7 +806,6 @@ public class MeshService extends Service {
             "sl.innerHTML=d.messages.slice().reverse().map(m=>`<div style='padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)'><b>${m.sender} (${m.hops}h):</b> ${m.text}</div>`).join('');}" +
             "setInterval(load,2500);load();</script></body></html>";
 
-        // 2. BlueGram Shared Social Platform (social.html)
         String socialHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
             ".av{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:999px;font-weight:800;color:#070b12;margin-right:10px;flex-shrink:0}" +
@@ -852,7 +855,6 @@ public class MeshService extends Service {
             "async function loadAll(){users=await(await fetch('_bluedb/users')).json();posts=await(await fetch('_bluedb/posts')).json();renderProf();renderFeed();}" +
             "setInterval(loadAll,4000);loadAll();</script></body></html>";
 
-        // 3. BlueTube Capsulated Retro Video Platform (bluetube.html)
         String tubeHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
             ".theater{background:#090e18;border:2px solid #2b3852;border-radius:26px;padding:14px;margin-top:10px;box-shadow:0 12px 32px rgba(0,0,0,.65)}" +
@@ -902,7 +904,6 @@ public class MeshService extends Service {
             "async function ld(){myDom=(await(await fetch('api/state')).json()).domain;vids=await(await fetch('_bluedb/videos')).json();vl.innerHTML=vids.slice().reverse().filter(v=>!v.deleted).map(v=>`<div class='cap'><div class='scr' style=\"${v.thumb?`background-image:url('${v.thumb}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE RETRO</span><span class='bdg'>${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg'>${esc(v.hostDomain)}</span></div></div><h4 style='margin:10px 0 4px' onclick=\"playV('${v.id}')\">${esc(v.title)}</h4><div style='color:#8b949e;font-size:13px'>${esc(v.description)}</div>${v.owner===cu?`<div style='margin-top:8px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:12px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:12px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`).join('')||'<div class=\"card\" style=\"color:#8b949e\">No videos on BlueTube yet.</div>';}" +
             "setInterval(ld,4500);ld();</script></body></html>";
 
-        // 4. Mini-App Studio (studio.html)
         String studioHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss + "textarea{font-family:monospace;font-size:12px}</style></head><body oncontextmenu='return false'>" +
             "<div class='nav'><a class='pill' href='index.html'>&larr; Hub</a></div>" +
