@@ -1,25 +1,41 @@
-name: Build BlueNet APK
-on: [push, workflow_dispatch]
+name: Build BlueNet Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Compile and Sign APK
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Compile and Sign BlueNet.apk
         run: |
           BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
           PLATFORM=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -n 1)
-          mkdir -p src/com/bluenet/mesh obj
-          cp MainActivity.java src/com/bluenet/mesh/
-          "$BUILD_TOOLS/aapt2" link -o unsigned.apk -I "$PLATFORM/android.jar" --manifest AndroidManifest.xml
-          javac --release 8 -classpath "$PLATFORM/android.jar" -d obj src/com/bluenet/mesh/MainActivity.java
+          mkdir -p src/com/bluenet/mesh obj res/drawable
+          cp MainActivity.java MeshService.java src/com/bluenet/mesh/
+          cp favicon.png res/drawable/favicon.png
+          "$BUILD_TOOLS/aapt2" compile --dir res -o res.zip
+          "$BUILD_TOOLS/aapt2" link -o unsigned.apk -I "$PLATFORM/android.jar" --manifest AndroidManifest.xml res.zip
+          javac --release 8 -classpath "$PLATFORM/android.jar" -d obj src/com/bluenet/mesh/*.java
           "$BUILD_TOOLS/d8" --lib "$PLATFORM/android.jar" --output . obj/com/bluenet/mesh/*.class
           zip -uj unsigned.apk classes.dex
           "$BUILD_TOOLS/zipalign" -f -p 4 unsigned.apk aligned.apk
           keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=BlueNet,O=Mesh,C=NP"
           "$BUILD_TOOLS/apksigner" sign --ks debug.keystore --ks-pass pass:android --out BlueNet.apk aligned.apk
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload BlueNet.apk
+        uses: actions/upload-artifact@v4
         with:
           name: BlueNet-APK
           path: BlueNet.apk
