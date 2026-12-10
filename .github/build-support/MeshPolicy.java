@@ -6,6 +6,8 @@ import java.util.Locale;
 /** Pure-Java mesh policy shared by the Android service and stress tests. */
 final class MeshPolicy {
     static final int NODE_ID_HEX_LENGTH = 12; // 48-bit stable node identity
+    static final int SYNC_PROTOCOL_VERSION = 7;
+    static final int ASSET_COMMIT_ACK_PROTOCOL = 7;
     static final int LEGACY_NODE_ID_HEX_LENGTH = 6;
     static final long PRIMARY_ROLE_DELAY_MS = 700L;
     // The higher-ID node is a recovery initiator only. It waits long enough for
@@ -15,6 +17,11 @@ final class MeshPolicy {
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
     private MeshPolicy() {}
+
+    static boolean supportsAssetCommitAck(int localProtocol, int remoteProtocol) {
+        return localProtocol >= ASSET_COMMIT_ACK_PROTOCOL
+                && remoteProtocol >= ASSET_COMMIT_ACK_PROTOCOL;
+    }
 
     static String createNodeId(SecureRandom random) {
         byte[] bytes = new byte[6];

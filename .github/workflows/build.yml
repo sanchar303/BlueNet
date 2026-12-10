@@ -39,7 +39,7 @@ jobs:
           fi
           grep -Fq 'package com.bluenet.mesh;' MeshPolicy.java
           grep -Fq 'final class MeshPolicy' MeshPolicy.java
-          for symbol in createNodeId normalizeNodeId isValidNodeId retryDelayMs shouldInitiate NODE_ID_HEX_LENGTH; do
+          for symbol in createNodeId normalizeNodeId isValidNodeId retryDelayMs shouldInitiate supportsAssetCommitAck SYNC_PROTOCOL_VERSION ASSET_COMMIT_ACK_PROTOCOL NODE_ID_HEX_LENGTH; do
             grep -Fq "$symbol" MeshPolicy.java || {
               echo "ERROR: MeshPolicy.java is missing required symbol: $symbol" >&2
               exit 1
@@ -51,6 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/mesh_stress_test.py
+          python3 tests/asset_transfer_test.py
           mkdir -p test-out
           javac --release 8 -d test-out MeshPolicy.java tests/MeshPolicyTest.java
           java -cp test-out com.bluenet.mesh.MeshPolicyTest
