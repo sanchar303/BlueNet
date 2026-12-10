@@ -8,7 +8,9 @@ final class MeshPolicy {
     static final int NODE_ID_HEX_LENGTH = 12; // 48-bit stable node identity
     static final int LEGACY_NODE_ID_HEX_LENGTH = 6;
     static final long PRIMARY_ROLE_DELAY_MS = 700L;
-    static final long SECONDARY_ROLE_DELAY_MS = 5500L;
+    // The higher-ID node is a recovery initiator only. It waits long enough for
+    // the lower-ID node to complete a normal session before attempting takeover.
+    static final long SECONDARY_ROLE_DELAY_MS = 15000L;
 
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
@@ -51,13 +53,23 @@ final class MeshPolicy {
     static boolean shouldInitiate(String localNodeId, String remoteNodeId,
                                   long nowMs, long changedAtMs, long retryAfterMs,
                                   boolean inFlight, boolean peerFresh, boolean force) {
-        if (inFlight || !peerFresh) return false;
-        if (!force && nowMs < retryAfterMs) return false;
+        if (inFlight || !peerFresh || localNodeId == null || remoteNodeId == null
+                || localNodeId.equals(remoteNodeId)) return false;
+        // A manual request may accelerate the elected initiator, but it must
+        // never erase failure backoff or make both ends dial simultaneously.
+        if (nowMs < retryAfterMs) return false;
+        boolean primary = localNodeId.compareTo(remoteNodeId) < 0;
+        long delay = primary ? PRIMARY_ROLE_DELAY_MS : SECONDARY_ROLE_DELAY_MS;
+        if (force && primary) delay = 250L;
         long anchor = Math.max(0L, changedAtMs);
-        long delay = roleDelayMs(localNodeId, remoteNodeId);
-        if (force) delay = localNodeId != null && remoteNodeId != null
-                && localNodeId.compareTo(remoteNodeId) < 0 ? 250L : 1800L;
         return nowMs - anchor >= delay;
+    }
+
+    static boolean shouldYieldToInbound(String localNodeId, String remoteNodeId) {
+        // Lower lexicographic node ID is the preferred initiator. A higher-ID
+        // local node should accept and yield to an inbound connection from it.
+        return localNodeId != null && remoteNodeId != null
+                && localNodeId.compareTo(remoteNodeId) > 0;
     }
 
     static long retryDelayMs(int failures) {
