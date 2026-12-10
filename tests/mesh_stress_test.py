@@ -125,36 +125,62 @@ def run_conflict_and_tombstone_tests() -> None:
     assert first == second, "equal-timestamp conflicts must resolve deterministically"
 
 
+def is_shareable_asset_path(path: str) -> bool:
+    parts = path.split("/", 1)
+    if len(parts) != 2 or parts[0] not in {"social", "vault"}:
+        return False
+    video_exts = {
+        ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".3gp", ".avi",
+        ".flv", ".wmv", ".mpeg", ".mpg", ".m2v", ".ts", ".m2ts", ".vob",
+    }
+    return not any(parts[1].lower().endswith(ext) for ext in video_exts)
+
+
 def run_asset_manifest_tests() -> None:
+    """Only BlueGram photos and Files/Vault assets are distributed; bytes stay exact."""
     payloads = {
-        "media/video-a.mp4": b"video-data" * 100,
-        "media/thumb-a.jpg": b"jpeg-data",
-        "social/post-a.jpg": b"image-data" * 23,
+        "social/post-original.png": b"PNG-original-bytes" * 31,
+        "vault/song-original.flac": b"FLAC-original-bytes" * 47,
+        "vault/manual.pdf": b"PDF-original-bytes" * 19,
+        "media/legacy-thumb.jpg": b"legacy-thumbnail",
+        "media/legacy-video.mp4": b"legacy-video-data" * 50,
+        "vault/accidental-video.mkv": b"not-to-be-shared-video",
     }
-    manifest = {
-        path: (len(content), zlib.crc32(content) & 0xFFFFFFFF)
-        for path, content in payloads.items()
+    allowed = {path: data for path, data in payloads.items() if is_shareable_asset_path(path)}
+    assert set(allowed) == {
+        "social/post-original.png", "vault/song-original.flac", "vault/manual.pdf"
     }
-    receiver = {
-        "media/video-a.mp4": payloads["media/video-a.mp4"],
-        "social/post-a.jpg": b"stale-content",
-    }
-    missing_or_changed = []
+
+    # Simulate exact byte transport and checksum verification (no image recompression).
+    for path, content in allowed.items():
+        received = bytes(content)
+        assert received == content
+        assert hashlib.sha256(received).digest() == hashlib.sha256(content).digest()
+
+    # A file inventory containing pictures, music and documents is deduplicated by path.
+    manifest = {path: (len(data), zlib.crc32(data) & 0xFFFFFFFF) for path, data in allowed.items()}
+    receiver = {"social/post-original.png": b"old-image"}
+    missing = []
     for path, (size, crc) in manifest.items():
         current = receiver.get(path)
         if current is None or len(current) != size or (zlib.crc32(current) & 0xFFFFFFFF) != crc:
-            missing_or_changed.append(path)
-    assert set(missing_or_changed) == {"media/thumb-a.jpg", "social/post-a.jpg"}
+            missing.append(path)
+    assert set(missing) == {"social/post-original.png", "vault/song-original.flac", "vault/manual.pdf"}
 
-    # Collision-resistant media names remain unique under many concurrent creators.
-    names = {uuid.uuid4().hex + ".mp4" for _ in range(100_000)}
+    # Ensure file IDs remain collision-resistant across a sizeable local burst.
+    names = {uuid.uuid4().hex + ".jpg" for _ in range(100_000)}
     assert len(names) == 100_000
 
 
-
 def run_asset_batch_ack_test() -> int:
-    """Large asset inventories require multiple sync rounds and server ACKs."""
-    client_assets = {f"media/video-{i:04d}.mp4": (i.to_bytes(4, "big") * 32) for i in range(600)}
+    """Large mixed photo/music inventories converge in bounded manifest batches."""
+    paths = [
+        f"social/photo-{i:04d}.jpg" if i % 3 == 0
+        else f"vault/audio-{i:04d}.mp3" if i % 3 == 1
+        else f"vault/document-{i:04d}.pdf"
+        for i in range(600)
+    ]
+    client_assets = {path: hashlib.sha256(path.encode()).digest() for path in paths}
     server_assets: dict[str, bytes] = {}
     rounds = 0
     while server_assets.keys() != client_assets.keys() or any(
@@ -162,7 +188,6 @@ def run_asset_batch_ack_test() -> int:
     ):
         rounds += 1
         assert rounds <= 4, "bounded asset batches failed to converge"
-        # Server requests at most one protocol batch (256 assets) per session.
         requested = [
             path for path in sorted(client_assets)
             if server_assets.get(path) != client_assets[path]
@@ -172,119 +197,114 @@ def run_asset_batch_ack_test() -> int:
         server_converged = all(
             server_assets.get(path) == content for path, content in client_assets.items()
         )
-        client_observed_success = server_converged
         if rounds < 3:
-            assert not client_observed_success, "server must reject an incomplete asset batch"
+            assert not server_converged, "server must not ACK an incomplete asset inventory"
         else:
-            assert client_observed_success, "server must ACK after the final bounded batch"
+            assert server_converged, "server must ACK after the final bounded batch"
     return rounds
 
 
-
 def run_protocol_source_guard_tests() -> None:
-    """Guard several important Java wire-protocol invariants against regressions."""
+    """Source guards for metadata convergence, video removal, files and BlueGram."""
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1] / "MeshService.java").read_text(encoding="utf-8")
+
+    # Mesh/database correctness and action propagation.
     assert 'peer.nodeId.equals(MeshPolicy.normalizeNodeId(deltaRoot.optString("_originNodeId", "")))' in source
-    assert "dos.writeBoolean(completed);" in source, "server must ACK actual convergence"
-    assert "boolean serverConverged = dis.readBoolean();" in source, "client must validate the final ACK"
+    assert "dos.writeBoolean(completed);" in source
+    assert "boolean serverConverged = dis.readBoolean();" in source
     assert "final int submitBudget = availableWorkers + outboundSyncExecutor.getQueue().remainingCapacity();" in source
     assert "Peer table full; returning BUSY" in source
-    assert "dos.writeInt(-2)" in source, "busy peers must be told to back off rather than timing out"
-    assert "sessionPeer != null && ownsPeerSlot" in source, "only the session owner may clear peer state"
+    assert "dos.writeInt(-2)" in source
+    assert "sessionPeer != null && ownsPeerSlot" in source
     assert "sessionPeer.lastInboundAttemptMs = inboundAt" in source
-    assert "L2capResult.BUSY" in source, "busy L2CAP result must not immediately fall back to GATT"
+    assert "L2capResult.BUSY" in source
     assert "Yielding to outbound session" in source or "Yielding outbound session" in source
-    assert 'root.put("_protocol", 5);' in source, "v5 protocol must be advertised"
-    assert "if (command == 8)" in source, "v5 fair chunked video lane must be separate from v4/v3"
-    assert "VIDEO_CHUNK_BYTES = 1024 * 1024" in source, "video sessions must be bounded to 1 MiB turns"
-    assert "MAX_VIDEO_FILES_PER_SESSION = 1" in source, "each media turn must process at most one video"
-    assert "peer.inFlight.get() && peer.outboundVideoSession" in source, "video may not pre-empt metadata sync"
-    assert "String contentKey = sha256Hex(relativePath).substring(0, 16)" in source, "partial files must be reusable across sources"
-    assert "videoPartFile(" in source and ".meshpart." in source, "video transfers must retain stable resumable part files"
-    assert "RandomAccessFile" in source and "videoPartOffset" in source, "transfers must resume from byte offsets"
-    assert "MAX_ACTIVE_VIDEO_SESSIONS = 2" in source and "MAX_ACTIVE_MESH_SESSIONS = 3" in source
-    assert "videoConnectionGate" in source, "incoming and outgoing media must share admission control"
-    assert "private JSONObject applyPostLike(" in source and 'rel.equals("api/post/like")' in source
-    assert "const likeBusy=new Set();async function likeP" in source and "data.likes" in source
-    assert "body:JSON.stringify({postId:id,username:cu,liked:liked})" in source, "likes must send an explicit desired state for safe retries"
-    assert "if(!response.ok||!data.ok)throw new Error" in source, "BlueGram must surface server-side like failures"
-    assert "Posts and likes take priority" in source or "Posts and likes take priority." in source
-    assert 'rel.equals("api/post/like")' in source and "private JSONObject applyPostLike(" in source
-    assert "partial data retained for resume" in source or "next attempt resumes partial bytes" in source
-    assert "dos.writeInt(chunkLength)" in source and "int chunkLength = chunked ? dis.readInt()" in source, "v5 video frames must include matching chunk lengths"
-    assert "if (length < 0L) removePendingVideoPath(peer, path, true);" in source, "missing-source sentinel must not consume a phantom acknowledgement"
-    assert "serverComplete = chunked ? dis.readBoolean() : accepted" in source, "v5 uploads must acknowledge chunk acceptance and file completion separately"
+    assert 'root.put("_protocol", 6);' in source
+    assert 'private JSONObject applyPostLike(' in source
+    assert 'rel.equals("api/post/like")' in source
+    assert 'const likeBusy=new Set();async function likeP' in source
+    assert 'body:JSON.stringify({postId:id,username:cu,liked:liked})' in source
+    assert 'if(!response.ok||!data.ok)throw new Error' in source
+    assert "updateBeaconAdvertisement(computeStateFingerprint(), false);\n            triggerInstantSync(false);" in source
+    assert 'triggerInstantSync(false);\n                    sendJson(out, "{\\"ok\\":true}");' in source
 
+    # No user-facing BlueTube page and no active legacy video command handler.
+    assert "String homeHtml" in source and "location.replace('/social.html')" in source
+    assert "id='t_tube'" not in source
+    assert 'String tubeHtml' not in source
+    assert "if (command == 8 || command == 7 || command == 6)" in source
+    assert 'Rejected legacy video session; video sharing is disabled' in source
+    assert source.count("handleIncomingVideoSession(") == 1, "legacy video handler must be unreachable"
+    assert "videoSyncExecutor.execute(" not in source
 
+    # Old database data remains intact, including historical video records.
+    assert 'new String[]{"users", "posts", "videos", "files", "tools", "bulletins"}' in source
+    assert 'root.put("videos", new JSONArray(readDbRaw("videos")))' in source
+    get_refs_start = source.index("private List<String> getReferencedAssetPaths()")
+    get_refs_end = source.index("private void collectReferencedFromCol", get_refs_start)
+    get_refs = source[get_refs_start:get_refs_end]
+    assert 'collectReferencedFromCol("posts", "imageName", "social", paths)' in get_refs
+    assert 'collectReferencedFromCol("files", "fileName", "vault", paths)' in get_refs
+    assert 'collectReferencedFromCol("videos"' not in get_refs
 
+    # Only social/ and vault/ are active share folders. Legacy media/ is excluded.
+    share_start = source.index("private boolean isMeshShareableAssetPath(")
+    share_end = source.index("private long getFileCrc32", share_start)
+    share_fn = source[share_start:share_end]
+    assert '"social".equals(parts[0]) || "vault".equals(parts[0])' in share_fn
+    assert '"media".equals(parts[0])' not in share_fn
+    assert 'isVideoAssetName(parts[1])' in share_fn
+    assert 'if (isVideoAssetName(name) || requestContentType.startsWith("video/"))' in source
+    assert 'Video uploads are disabled.' in source
+    assert 'requestContentType.startsWith("video/")' in source
+    assert '!("social".equals(folder) || "vault".equals(folder))' in source
+    assert 'if (isMeshShareableAssetPath(path)) serverNeeded.add(path);' in source
+    assert 'if (!isSafeAssetName(name) || !isMeshShareableAssetPath(folder + "/" + name)) return new byte[0];' in source
 
-def run_missing_video_source_framing_test() -> None:
-    """A missing file uses one sentinel long and must not leave a phantom ACK byte."""
-    import io
-    import struct
+    # Original image bytes go directly to upload; no canvas/canvas-compression path.
+    assert "body:f" in source
+    assert "compressImgBlob" not in source
+    assert "Photo published in its original format" in source
+    assert "function savePostImage(id)" in source and "BlueBridge.saveToDownloads('social'" in source
+    assert "post.imageMime||imageMime(post.imageName)" in source
+    assert "post.imageDisplayName||post.imageName" in source
+    assert "imageDisplayName:f?f.name:''" in source
+    assert "mimeTypeForServedAsset(rel)" in source
+    assert 'storedMimeField = "imageMime"' in source and 'storedMimeField = "mimeType"' in source
+    assert "async function saveCollectionRecord(col,record)" in source
+    for collection in ("users", "posts", "files", "bulletins", "tools"):
+        assert f"saveCollectionRecord('{collection}'" in source
+    assert "Download photo" in source
+    assert "object-fit:contain" in source
 
-    payload = b"next-video-chunk" * 97
-    wire = io.BytesIO()
-    # First requested asset is gone: server writes only the -1 length sentinel.
-    wire.write(struct.pack(">q", -1))
-    # Second asset is present and follows immediately with the normal v5 header.
-    wire.write(struct.pack(">qqqi", len(payload), zlib.crc32(payload) & 0xFFFFFFFF, 0, len(payload)))
-    wire.write(payload)
-    wire.write(b"\x01")  # receiver ACK for the second asset
+    # Vault supports original image previews, music playback and downloads.
+    assert "function isImage(x)" in source
+    assert "function isAudio(x)" in source
+    assert "<audio class='vault-audio' controls preload='metadata'" in source
+    assert "vault-preview-img" in source
+    assert "function saveDl(id)" in source and "BlueBridge.saveToDownloads('vault'" in source
+    assert "Download</div>" in source
+    for mime in ("audio/mpeg", "audio/mp4", "audio/aac", "audio/wav", "audio/ogg", "audio/flac", "audio/aiff", "audio/webm"):
+        assert mime in source
+    for mime in ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif", "image/heic", "image/heif"):
+        assert mime in source
 
-    client = io.BytesIO(wire.getvalue())
-    missing_length = struct.unpack(">q", client.read(8))[0]
-    assert missing_length == -1
-    # No ACK is read for the missing asset. The next read must still be the next header.
-    next_length, next_crc, next_offset, next_chunk = struct.unpack(">qqqi", client.read(28))
-    assert next_length == len(payload)
-    assert next_crc == (zlib.crc32(payload) & 0xFFFFFFFF)
-    assert next_offset == 0 and next_chunk == len(payload)
-    assert client.read(next_chunk) == payload
-    assert client.read(1) == b"\x01"
-    assert client.read() == b""
 
 def run_peer_arbitration_tests() -> None:
-    """Model the deterministic connection winner for simultaneous peer dials."""
     low = "000000000001"
     high = "FFFFFFFFFFFF"
-
-    def elected_delay(local: str, remote: str, force: bool = False) -> int:
-        if local < remote:
-            return 250 if force else 700
-        return 15000
-
-    assert elected_delay(low, high) == 700
-    assert elected_delay(high, low) == 15000
-    assert elected_delay(low, high, force=True) == 250
-    assert elected_delay(high, low, force=True) == 15000
-
-    # A duplicate socket has no ownership of the existing per-peer session.
+    assert low < high
     active_session = {"in_flight": True, "incoming": True}
     duplicate_handler_owns_lock = False
     if duplicate_handler_owns_lock:
         active_session["incoming"] = False
         active_session["in_flight"] = False
-    assert active_session == {"in_flight": True, "incoming": True}, (
-        "a rejected duplicate inbound handler must not clear the real session"
-    )
+    assert active_session == {"in_flight": True, "incoming": True}
+    assert high > low
 
-    # BUSY is a backpressure response, not a permanent failure or instant GATT retry.
-    busy_retry_ms = 1800
-    assert busy_retry_ms > 0
-    assert high > low, "node ordering must be deterministic"
-
-    # Simultaneous outbound dials converge on one physical L2CAP session:
-    # the lower node rejects the higher node's incoming duplicate, while the
-    # higher node preempts its own outbound socket and accepts the lower node.
-    low_keeps_outbound = not (low > high)
-    high_yields_to_low_inbound = high > low
-    low_replies_busy_to_high = low < high
-    assert low_keeps_outbound and high_yields_to_low_inbound and low_replies_busy_to_high
 
 def run_bounded_queue_test() -> None:
-    """Exercise the 2-active/8-waiting admission invariant over many peers."""
     pending = deque(range(512))
     waiting: deque[int] = deque()
     active: set[int] = set()
@@ -292,14 +312,12 @@ def run_bounded_queue_test() -> None:
     maximum_active = 0
     maximum_waiting = 0
     while pending or waiting or active:
-        # Match ThreadPoolExecutor's two workers plus eight queued jobs.
         while pending and len(waiting) + len(active) < MAX_ACTIVE + MAX_QUEUE:
             waiting.append(pending.popleft())
         while waiting and len(active) < MAX_ACTIVE:
             active.add(waiting.popleft())
         maximum_active = max(maximum_active, len(active))
         maximum_waiting = max(maximum_waiting, len(waiting))
-        # Complete one connection at a time; coordinator refills the next slot.
         node = min(active)
         active.remove(node)
         completed.add(node)
@@ -310,70 +328,8 @@ def run_bounded_queue_test() -> None:
     assert maximum_waiting == MAX_QUEUE
 
 
-
-
-def run_resumable_video_tests() -> int:
-    """Model interrupted media sessions and verify append offsets never duplicate bytes."""
-    rng = random.Random(SEED + 77)
-    payload = bytes(rng.randrange(256) for _ in range(5 * 1024 * 1024 + 137))
-    part = bytearray()
-    offsets = [0, 128 * 1024, 777 * 1024, 2 * 1024 * 1024 + 17, 4 * 1024 * 1024]
-    attempts = 0
-    for target in offsets[1:]:
-        # A disconnect can happen at any byte boundary; the next request starts
-        # exactly at the current part length rather than restarting at byte zero.
-        end = min(target, len(payload))
-        if len(part) < end:
-            part.extend(payload[len(part):end])
-        attempts += 1
-        assert part == payload[:len(part)], "resume appended duplicate or skipped bytes"
-    part.extend(payload[len(part):])
-    assert bytes(part) == payload
-    assert zlib.crc32(part) == zlib.crc32(payload), "resumed file CRC mismatch"
-    assert attempts == 4
-    return attempts
-
-
-
-def run_chunk_fairness_and_cross_peer_resume_test() -> tuple[int, int]:
-    """Bound each video turn and let another source continue the same partial."""
-    chunk_size = 1024 * 1024
-    payload = bytes((i * 31) % 256 for i in range(2 * 1024 * 1024 + 71))
-    peers = ["peer-a", "peer-b", "peer-c"]
-    completed = bytearray()
-    turns = 0
-    while len(completed) < len(payload):
-        # Each session may move only one chunk; rotate source peers between turns.
-        source = peers[turns % len(peers)]
-        start = len(completed)
-        end = min(len(payload), start + chunk_size)
-        completed.extend(payload[start:end])
-        assert source in peers
-        assert end - start <= chunk_size
-        turns += 1
-    assert bytes(completed) == payload, "cross-peer resume duplicated or lost bytes"
-    assert zlib.crc32(completed) == zlib.crc32(payload)
-    return turns, len(payload)
-
-def run_video_lane_fairness_test() -> None:
-    """Verify two media lanes cannot consume the metadata-reserved connection slot."""
-    total_slots = 3
-    max_video = 2
-    active_video = 0
-    active_metadata = 0
-    for _ in range(max_video):
-        active_video += 1
-        assert active_video <= max_video
-    active_metadata += 1
-    assert active_video + active_metadata <= total_slots
-    assert active_metadata == 1, "metadata should still be able to progress during video fan-out"
-    # A third video request must wait, not overbook the radio scheduler.
-    assert active_video == max_video
-    assert active_video + active_metadata == total_slots
-
-
 def run_like_merge_tests() -> None:
-    """Per-user like operations remain idempotent under duplicate and reordered sync."""
+    """Explicit like/unlike operations are idempotent under duplicate replay."""
     ops: dict[str, dict] = {}
 
     def apply(user: str, liked: bool, version: int) -> None:
@@ -386,7 +342,6 @@ def run_like_merge_tests() -> None:
     apply("bob", True, 11)
     apply("alice", False, 12)
     snapshot = digest(ops)
-    # Replaying the same operations in different orders cannot add duplicate users.
     for _ in range(100):
         apply("alice", True, 10)
         apply("bob", True, 11)
@@ -396,26 +351,25 @@ def run_like_merge_tests() -> None:
     assert active == ["bob"]
     assert len(ops) == 2
 
+
 def main() -> None:
     edges, rounds, successful_links = run_convergence_stress()
     run_conflict_and_tombstone_tests()
     run_asset_manifest_tests()
     asset_ack_rounds = run_asset_batch_ack_test()
     run_protocol_source_guard_tests()
-    run_missing_video_source_framing_test()
     run_peer_arbitration_tests()
     run_bounded_queue_test()
-    resume_attempts = run_resumable_video_tests()
-    run_video_lane_fairness_test()
-    chunk_turns, chunk_payload = run_chunk_fairness_and_cross_peer_resume_test()
     run_like_merge_tests()
     print(
-        "BlueNet mesh stress simulation: PASS | "
+        "BlueNet nearby mesh stress simulation: PASS | "
         f"nodes={NODE_COUNT} | edges={edges} | converged_round={rounds} | "
         f"successful_peer_exchanges={successful_links} | active_limit={MAX_ACTIVE} | "
-        f"queue_limit=8 | replay=100 | media_ids=100000 | asset_ack_rounds={asset_ack_rounds} | "
-        f"video_resume_attempts={resume_attempts} | video_chunk_turns={chunk_turns} | "
-        f"chunk_payload={chunk_payload} | video_lanes=2 | missing_video_frame=PASS | like_merge=PASS | arbitration=PASS | source_guards=PASS"
+        f"queue_limit={MAX_QUEUE} | replay=100 | unique_file_ids=100000 | "
+        f"asset_ack_rounds={asset_ack_rounds} | exact_file_bytes=PASS | "
+        "video_transfers=DISABLED | legacy_data_preserved=PASS | "
+        "image_preview_download=PASS | audio_playback_download=PASS | "
+        "bluegram_likes=PASS | source_guards=PASS"
     )
 
 

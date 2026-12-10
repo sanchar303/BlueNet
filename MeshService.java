@@ -263,7 +263,7 @@ public class MeshService extends Service {
     private final Map<String, Integer> peerMtu = new ConcurrentHashMap<>();
     private final Map<String, Semaphore> notifyAckByDevice = new ConcurrentHashMap<>();
     private final Map<String, FileDigest> fileDigestCache = new ConcurrentHashMap<>();
-    private final Map<String, TransferProgress> activeVideoTransfers = new ConcurrentHashMap<>();
+    private final Map<String, TransferProgress> activeAssetTransfers = new ConcurrentHashMap<>();
     private final Set<BluetoothSocket> liveL2capSockets = ConcurrentHashMap.newKeySet();
     private final ReentrantLock[] assetLockStripes = createAssetLockStripes();
     private final ConcurrentLinkedDeque<String> debugLogs = new ConcurrentLinkedDeque<>();
@@ -354,28 +354,33 @@ public class MeshService extends Service {
         }
     }
 
-    private String beginVideoTransfer(String folder, String name, long totalBytes) {
-        if (!"media".equals(folder) || !isVideoAssetName(name)) return null;
-        String key = "video-" + transferSequence.incrementAndGet();
-        activeVideoTransfers.put(key, new TransferProgress(totalBytes));
+    private String beginAssetTransfer(String folder, String name, long totalBytes) {
+        if (totalBytes <= 0L || !isMeshShareableAssetPath(folder + "/" + name)) return null;
+        String key = "asset-" + transferSequence.incrementAndGet();
+        activeAssetTransfers.put(key, new TransferProgress(totalBytes));
         return key;
     }
 
-    private void updateVideoTransfer(String key, long completedBytes) {
+    private void updateAssetTransfer(String key, long completedBytes) {
         if (key == null) return;
-        TransferProgress progress = activeVideoTransfers.get(key);
+        TransferProgress progress = activeAssetTransfers.get(key);
         if (progress != null) progress.completed = Math.max(0L, completedBytes);
     }
 
-    private void finishVideoTransfer(String key) {
-        if (key != null) activeVideoTransfers.remove(key);
+    private void finishAssetTransfer(String key) {
+        if (key != null) activeAssetTransfers.remove(key);
     }
 
     private static boolean isVideoAssetName(String name) {
         if (name == null) return false;
         String lower = name.toLowerCase(Locale.US);
         return lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mov")
-                || lower.endsWith(".webm") || lower.endsWith(".mkv") || lower.endsWith(".3gp");
+                || lower.endsWith(".webm") || lower.endsWith(".mkv") || lower.endsWith(".3gp")
+                || lower.endsWith(".avi") || lower.endsWith(".flv") || lower.endsWith(".wmv")
+                || lower.endsWith(".mpeg") || lower.endsWith(".mpg") || lower.endsWith(".mpe")
+                || lower.endsWith(".m2v") || lower.endsWith(".ts") || lower.endsWith(".m2ts")
+                || lower.endsWith(".vob") || lower.endsWith(".ogv") || lower.endsWith(".asf")
+                || lower.endsWith(".3g2") || lower.endsWith(".f4v") || lower.endsWith(".divx");
     }
 
     private static boolean isDeferredVideoAssetPath(String relativePath) {
@@ -383,12 +388,12 @@ public class MeshService extends Service {
         return isVideoAssetName(relativePath.substring("media/".length()));
     }
 
-    private static List<String> filterVideoPaths(Collection<String> paths, boolean videos) {
+    private List<String> filterVideoPaths(Collection<String> paths, boolean videos) {
         List<String> out = new ArrayList<>();
-        if (paths == null) return out;
-        for (String path : paths) {
-            if (isSafeRelativePathForFilter(path) && isDeferredVideoAssetPath(path) == videos) out.add(path);
-        }
+        // Keep the old two-list wire layout for v3-v5 peers. The deferred-video
+        // list is always empty; the urgent list carries shareable non-video files.
+        if (videos || paths == null) return out;
+        for (String path : paths) if (isMeshShareableAssetPath(path)) out.add(path);
         Collections.sort(out);
         return out;
     }
@@ -1213,195 +1218,14 @@ public class MeshService extends Service {
                     break;
                 }
 
-                if (command == 8) { // v5 chunked/resumable video lane with fair peer rotation.
-                    handleIncomingVideoSession(dis, dos, guard, true);
-                    break;
-                } else if (command == 7) { // v4 full-file resumable compatibility lane.
-                    handleIncomingVideoSession(dis, dos, guard, false);
-                    break;
-                } else if (command == 6) { // v3 compatibility lane for older BlueNet installs.
-                    remoteNodeId = MeshPolicy.normalizeNodeId(dis.readUTF());
-                    if (!MeshPolicy.isValidNodeId(remoteNodeId) || remoteNodeId.equals(nodeId)) {
-                        dos.writeInt(-2);
-                        dos.flush();
-                        transferFailed = true;
-                        break;
-                    }
-                    sessionPeer = peers.get(remoteNodeId);
-                    if (sessionPeer == null) {
-                        if (peers.size() >= MAX_TRACKED_PEERS) {
-                            dos.writeInt(-2);
-                            dos.flush();
-                            break;
-                        }
-                        PeerNode created = new PeerNode();
-                        created.nodeId = remoteNodeId;
-                        PeerNode previous = peers.putIfAbsent(remoteNodeId, created);
-                        sessionPeer = previous == null ? created : previous;
-                    }
-                    ownsPeerSlot = sessionPeer.inFlight.compareAndSet(false, true);
-                    if (!ownsPeerSlot) {
-                        dos.writeInt(-2);
-                        dos.flush();
-                        break;
-                    }
-                    videoSlot = videoConnectionGate.tryAcquire(1200L, TimeUnit.MILLISECONDS);
-                    if (!videoSlot) {
-                        dos.writeInt(-2);
-                        dos.flush();
-                        break;
-                    }
-                    globalSlot = meshConnectionGate.tryAcquire(1200L, TimeUnit.MILLISECONDS);
-                    if (!globalSlot) {
-                        dos.writeInt(-2);
-                        dos.flush();
-                        break;
-                    }
-                    sessionPeer.incomingSyncInProgress = true;
-                    sessionPeer.lastInboundAttemptMs = System.currentTimeMillis();
-                    sessionPeer.lastResult = "Receiving video";
-                    beginMeshSession();
-                    activeInboundSyncs.incrementAndGet();
-                    meshSessionStarted = true;
-                    sawVideoCommand = true;
-                    guard.setTimeout(VIDEO_SOCKET_IDLE_TIMEOUT_MS);
-                    dos.writeInt(0);
+                if (command == 8 || command == 7 || command == 6) {
+                    // BlueTube/video distribution has been removed. Reject all legacy
+                    // video-only commands before allocating peer/session resources.
+                    // Legacy senders expect the normal admission integer here.
+                    dos.writeInt(-2);
                     dos.flush();
-
-                    int downloadCount = dis.readInt();
-                    if (downloadCount < 0 || downloadCount > MAX_COMPAT_VIDEO_FILES_PER_SESSION) { transferFailed = true; break; }
-                    List<String> requestedDownloads = new ArrayList<>(downloadCount);
-                    for (int i = 0; i < downloadCount; i++) {
-                        String path = dis.readUTF();
-                        if (!isSafeRelativeAssetPath(path) || !isDeferredVideoAssetPath(path)) { transferFailed = true; break; }
-                        requestedDownloads.add(path);
-                    }
-                    if (transferFailed) break;
-                    int uploadCount = dis.readInt();
-                    if (uploadCount < 0 || uploadCount > MAX_COMPAT_VIDEO_FILES_PER_SESSION) { transferFailed = true; break; }
-                    List<AssetInfo> requestedUploads = new ArrayList<>(uploadCount);
-                    long declaredUploadBytes = 0L;
-                    for (int i = 0; i < uploadCount; i++) {
-                        String folder = dis.readUTF();
-                        String name = safeAssetName(dis.readUTF());
-                        long length = dis.readLong();
-                        long crc = dis.readLong();
-                        String path = folder + "/" + name;
-                        declaredUploadBytes += Math.max(0L, length);
-                        if (!"media".equals(folder) || name == null || !isVideoAssetName(name)
-                                || length <= 0L || length > MAX_HTTP_UPLOAD_BYTES || crc < 0L
-                                || declaredUploadBytes > MAX_VIDEO_BYTES_PER_SESSION) {
-                            transferFailed = true;
-                            break;
-                        }
-                        requestedUploads.add(new AssetInfo(path, length, crc));
-                    }
-                    if (transferFailed) break;
-
-                    boolean mediaOk = true;
-                    for (String path : requestedDownloads) {
-                        String[] parts = path.split("/", 2);
-                        File source = new File(new File(siteRoot, parts[0]), parts[1]);
-                        if (!source.isFile() || source.length() <= 0L || source.length() > MAX_HTTP_UPLOAD_BYTES) {
-                            dos.writeLong(-1L);
-                            dos.flush();
-                            // v3 clients wrote a false ACK for this sentinel; v4 clients
-                            // use command 7 and never send a byte when no payload follows.
-                            if (sessionPeer.protocolVersion < 4) {
-                                try { dis.readBoolean(); guard.touch(); } catch (IOException ignored) {}
-                            }
-                            mediaOk = false;
-                            continue;
-                        }
-                        long length = source.length();
-                        long crc = getFileCrc32(source, path);
-                        if (crc < 0L) {
-                            dos.writeLong(-1L);
-                            dos.flush();
-                            mediaOk = false;
-                            continue;
-                        }
-                        dos.writeLong(length);
-                        dos.writeLong(crc);
-                        dos.flush();
-                        String videoKey = beginVideoTransfer(parts[0], parts[1], length);
-                        try (InputStream input = new BufferedInputStream(new FileInputStream(source), VIDEO_IO_BUFFER_BYTES)) {
-                            byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
-                            long sent = 0L;
-                            int n;
-                            while ((n = input.read(buffer)) != -1) {
-                                dos.write(buffer, 0, n);
-                                sent += n;
-                                guard.touch();
-                                updateVideoTransfer(videoKey, sent);
-                            }
-                            dos.flush();
-                            if (!dis.readBoolean()) mediaOk = false;
-                        } finally {
-                            finishVideoTransfer(videoKey);
-                        }
-                    }
-
-                    for (AssetInfo upload : requestedUploads) {
-                        String[] parts = upload.path.split("/", 2);
-                        File dir = new File(siteRoot, parts[0]);
-                        if (!dir.exists() && !dir.mkdirs()) {
-                            skipFully(dis, upload.length, guard);
-                            dos.writeBoolean(false);
-                            dos.flush();
-                            mediaOk = false;
-                            continue;
-                        }
-                        File dest = new File(dir, parts[1]);
-                        File tmp = new File(dir, parts[1] + ".video.part." + nodeId + "." + transferSequence.incrementAndGet());
-                        ReentrantLock lock = assetLock(upload.path);
-                        lock.lock();
-                        String videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
-                        boolean saved = false;
-                        try {
-                            try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp), VIDEO_IO_BUFFER_BYTES)) {
-                                byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
-                                long remaining = upload.length;
-                                long received = 0L;
-                                while (remaining > 0L) {
-                                    int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                                    if (n < 0) break;
-                                    output.write(buffer, 0, n);
-                                    remaining -= n;
-                                    received += n;
-                                    guard.touch();
-                                    updateVideoTransfer(videoKey, received);
-                                }
-                                output.flush();
-                            }
-                            if (tmp.isFile() && tmp.length() == upload.length
-                                    && computeFileCrc32(tmp) == upload.crc32
-                                    && replaceFileAtomically(tmp, dest)) {
-                                saved = true;
-                                fileDigestCache.remove(upload.path);
-                                markStateDirty();
-                                logEvent("VIDEO", "Received " + upload.path + " (" + upload.length + "B)");
-                            }
-                        } finally {
-                            finishVideoTransfer(videoKey);
-                            if (!saved) tmp.delete();
-                            lock.unlock();
-                        }
-                        dos.writeBoolean(saved);
-                        dos.flush();
-                        if (!saved) mediaOk = false;
-                    }
-                    dos.writeBoolean(mediaOk);
-                    dos.flush();
-                    if (mediaOk) {
-                        sessionPeer.lastResult = "Video transfer complete";
-                        updateBeaconAdvertisement(computeStateFingerprint(), false);
-                        triggerInstantSync(false);
-                        logEvent("VIDEO", "Video exchange completed with Peer #" + remoteNodeId);
-                    } else {
-                        sessionPeer.lastResult = "Video transfer incomplete";
-                        transferFailed = true;
-                    }
+                    transferFailed = true;
+                    logEvent("L2CAP_SRV", "Rejected legacy video session; video sharing is disabled");
                     break;
                 } else if (command == 1) { // Exchange canonical database + asset manifests.
                     if (sawSyncCommand) { transferFailed = true; break; }
@@ -1564,7 +1388,7 @@ public class MeshService extends Service {
                     String folder = dis.readUTF().replaceAll("[^a-zA-Z0-9_-]", "");
                     String name = safeAssetName(dis.readUTF());
                     guard.touch();
-                    if (!isAllowedAssetFolder(folder) || name == null) {
+                    if (name == null || !isMeshShareableAssetPath(folder + "/" + name)) {
                         dos.writeLong(-1L);
                         dos.flush();
                         continue;
@@ -1572,7 +1396,7 @@ public class MeshService extends Service {
                     String relativePath = folder + "/" + name;
                     ReentrantLock lock = assetLock(relativePath);
                     lock.lock();
-                    String videoKey = null;
+                    String assetKey = null;
                     try {
                         File file = new File(new File(siteRoot, folder), name);
                         if (!file.isFile() || file.length() <= 0L || file.length() > MAX_HTTP_UPLOAD_BYTES) {
@@ -1583,7 +1407,7 @@ public class MeshService extends Service {
                         long total = file.length();
                         dos.writeLong(total);
                         dos.flush();
-                        videoKey = beginVideoTransfer(folder, name, total);
+                        assetKey = beginAssetTransfer(folder, name, total);
                         try (InputStream input = new BufferedInputStream(new FileInputStream(file))) {
                             byte[] buffer = new byte[65536];
                             long sent = 0L;
@@ -1592,13 +1416,13 @@ public class MeshService extends Service {
                                 dos.write(buffer, 0, n);
                                 sent += n;
                                 guard.touch();
-                                updateVideoTransfer(videoKey, sent);
+                                updateAssetTransfer(assetKey, sent);
                             }
                         }
                         dos.flush();
                         logEvent("L2CAP_SRV", "Sent " + relativePath + " (" + total + "B)");
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                         lock.unlock();
                     }
                 } else if (command == 3) { // Client pushes a file this server requested.
@@ -1607,7 +1431,8 @@ public class MeshService extends Service {
                     String name = safeAssetName(dis.readUTF());
                     long totalLength = dis.readLong();
                     guard.touch();
-                    if (!isAllowedAssetFolder(folder) || name == null || totalLength <= 0L || totalLength > MAX_HTTP_UPLOAD_BYTES) {
+                    if (name == null || !isMeshShareableAssetPath(folder + "/" + name)
+                            || totalLength <= 0L || totalLength > MAX_HTTP_UPLOAD_BYTES) {
                         transferFailed = true;
                         break;
                     }
@@ -1623,7 +1448,7 @@ public class MeshService extends Service {
                     File tmp = new File(dir, name + ".part." + nodeId + "." + transferSequence.incrementAndGet());
                     ReentrantLock lock = assetLock(relativePath);
                     lock.lock();
-                    String videoKey = beginVideoTransfer(folder, name, totalLength);
+                    String assetKey = beginAssetTransfer(folder, name, totalLength);
                     boolean saved = false;
                     try {
                         try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp))) {
@@ -1637,7 +1462,7 @@ public class MeshService extends Service {
                                 remaining -= n;
                                 received += n;
                                 guard.touch();
-                                updateVideoTransfer(videoKey, received);
+                                updateAssetTransfer(assetKey, received);
                             }
                             output.flush();
                         }
@@ -1650,7 +1475,7 @@ public class MeshService extends Service {
                             logEvent("L2CAP_SRV", "Received " + relativePath + " (" + totalLength + "B)");
                         }
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                         if (!saved) tmp.delete();
                         lock.unlock();
                     }
@@ -1846,7 +1671,7 @@ public class MeshService extends Service {
                 File source = new File(new File(siteRoot, parts[0]), parts[1]);
                 ReentrantLock lock = assetLock(path);
                 lock.lock();
-                String videoKey = null;
+                String assetKey = null;
                 try {
                     if (!source.isFile() || source.length() != expected.length
                             || getFileCrc32(source, path) != expected.crc32 || offset > source.length()) {
@@ -1865,8 +1690,8 @@ public class MeshService extends Service {
                     dos.writeLong(offset);
                     if (chunked) dos.writeInt(chunkLength);
                     dos.flush();
-                    videoKey = beginVideoTransfer(parts[0], parts[1], expected.length);
-                    updateVideoTransfer(videoKey, offset);
+                    assetKey = beginAssetTransfer(parts[0], parts[1], expected.length);
+                    updateAssetTransfer(assetKey, offset);
                     try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
                         input.seek(offset);
                         byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
@@ -1879,13 +1704,13 @@ public class MeshService extends Service {
                             remaining -= n;
                             sent += n;
                             guard.touch();
-                            updateVideoTransfer(videoKey, sent);
+                            updateAssetTransfer(assetKey, sent);
                         }
                     }
                     dos.flush();
                     if (!dis.readBoolean()) mediaOk = false;
                 } finally {
-                    finishVideoTransfer(videoKey);
+                    finishAssetTransfer(assetKey);
                     lock.unlock();
                 }
             }
@@ -1911,7 +1736,7 @@ public class MeshService extends Service {
                 }
                 ReentrantLock lock = assetLock(upload.path);
                 lock.lock();
-                String videoKey = null;
+                String assetKey = null;
                 boolean saved = assetMatches(upload);
                 boolean accepted = saved;
                 long offset = upload.length;
@@ -1939,8 +1764,8 @@ public class MeshService extends Service {
                         dos.writeInt(chunkLength);
                         dos.flush();
                         if (!saved && chunkLength > 0) {
-                            videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
-                            updateVideoTransfer(videoKey, offset);
+                            assetKey = beginAssetTransfer(parts[0], parts[1], upload.length);
+                            updateAssetTransfer(assetKey, offset);
                             long remaining = chunkLength;
                             long received = offset;
                             FileOutputStream raw = new FileOutputStream(part, offset > 0L);
@@ -1953,7 +1778,7 @@ public class MeshService extends Service {
                                     remaining -= n;
                                     received += n;
                                     guard.touch();
-                                    updateVideoTransfer(videoKey, received);
+                                    updateAssetTransfer(assetKey, received);
                                 }
                                 output.flush();
                                 raw.getFD().sync();
@@ -1981,8 +1806,8 @@ public class MeshService extends Service {
                         dos.writeLong(saved ? upload.length : offset);
                         dos.flush();
                         if (!saved && offset < upload.length) {
-                            videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
-                            updateVideoTransfer(videoKey, offset);
+                            assetKey = beginAssetTransfer(parts[0], parts[1], upload.length);
+                            updateAssetTransfer(assetKey, offset);
                             long remaining = upload.length - offset;
                             long received = offset;
                             FileOutputStream raw = new FileOutputStream(part, offset > 0L);
@@ -1995,7 +1820,7 @@ public class MeshService extends Service {
                                     remaining -= n;
                                     received += n;
                                     guard.touch();
-                                    updateVideoTransfer(videoKey, received);
+                                    updateAssetTransfer(assetKey, received);
                                 }
                                 output.flush();
                                 raw.getFD().sync();
@@ -2017,7 +1842,7 @@ public class MeshService extends Service {
                         if (!saved) mediaOk = false;
                     }
                 } finally {
-                    finishVideoTransfer(videoKey);
+                    finishAssetTransfer(assetKey);
                     lock.unlock();
                 }
             }
@@ -2079,80 +1904,12 @@ public class MeshService extends Service {
     }
 
     private void queueVideoAssetSync(PeerNode peer) {
-        if (peer == null || peer.nodeId == null || !serviceRunning || !meshRunning) return;
-        if (peer.pendingVideoDownloads.isEmpty() && peer.pendingVideoUploads.isEmpty()) return;
-        if (System.currentTimeMillis() < peer.videoRetryAfterMs) return;
-        if (!queuedVideoPeers.add(peer.nodeId)) return;
-        try {
-            videoSyncExecutor.execute(() -> {
-                boolean peerLock = false;
-                boolean globalSlot = false;
-                boolean videoSlot = false;
-                boolean sessionStarted = false;
-                boolean sent = false;
-                try {
-                    if (!serviceRunning || !meshRunning || !hasBlePermissions()) return;
-                    if (!peer.videoInFlight.compareAndSet(false, true)) return;
-                    peerLock = peer.inFlight.compareAndSet(false, true);
-                    if (!peerLock) return;
-                    BluetoothDevice target = peer.device;
-                    int psm = peer.l2capPsm;
-                    if (target == null || psm <= 0 || Build.VERSION.SDK_INT < 29) return;
-                    if (System.currentTimeMillis() - peer.lastSeenMs > PEER_FRESH_MS) return;
-                    videoSlot = videoConnectionGate.tryAcquire(1500L, TimeUnit.MILLISECONDS);
-                    if (!videoSlot) return;
-                    globalSlot = meshConnectionGate.tryAcquire(2, TimeUnit.SECONDS);
-                    if (!globalSlot) return;
-                    beginMeshSession();
-                    activeOutboundSyncs.incrementAndGet();
-                    sessionStarted = true;
-                    peer.lastResult = "Syncing video in background";
-                    sent = peer.protocolVersion >= 5
-                            ? syncVideoAssetsViaL2cap(peer, target, psm, true)
-                            : (peer.protocolVersion >= 4
-                                ? syncVideoAssetsViaL2cap(peer, target, psm, false)
-                                : syncVideoAssetsViaL2capLegacy(peer, target, psm));
-                    if (sent) {
-                        peer.videoFailures = 0;
-                        peer.videoRetryAfterMs = 0L;
-                        peer.lastResult = (peer.pendingVideoDownloads.isEmpty() && peer.pendingVideoUploads.isEmpty())
-                                ? "Synced" : "Videos queued";
-                    } else {
-                        peer.videoFailures = Math.min(10, peer.videoFailures + 1);
-                        long delay = Math.min(120000L, 5000L << Math.min(4, peer.videoFailures - 1));
-                        peer.videoRetryAfterMs = System.currentTimeMillis() + delay
-                                + ThreadLocalRandom.current().nextLong(0L, 1500L);
-                        peer.lastResult = "Video retry queued";
-                    }
-                } catch (Exception e) {
-                    peer.videoFailures = Math.min(10, peer.videoFailures + 1);
-                    peer.videoRetryAfterMs = System.currentTimeMillis() + Math.min(120000L, 5000L << Math.min(4, peer.videoFailures - 1));
-                    logEvent("VIDEO", "Peer #" + peer.nodeId + " transfer retry: " + e.getClass().getSimpleName());
-                } finally {
-                    if (sessionStarted) {
-                        activeOutboundSyncs.decrementAndGet();
-                        endMeshSession();
-                    }
-                    if (globalSlot) meshConnectionGate.release();
-                    if (videoSlot) videoConnectionGate.release();
-                    if (peerLock) peer.inFlight.set(false);
-                    peer.videoInFlight.set(false);
-                    queuedVideoPeers.remove(peer.nodeId);
-                    if (serviceRunning && meshRunning
-                            && (!peer.pendingVideoDownloads.isEmpty() || !peer.pendingVideoUploads.isEmpty())
-                            && System.currentTimeMillis() - peer.lastSeenMs <= PEER_FRESH_MS) {
-                        long retryDelay = sent ? 200L : Math.max(1500L, peer.videoRetryAfterMs - System.currentTimeMillis());
-                        try { socketWatchdog.schedule(() -> queueVideoAssetSync(peer), retryDelay, TimeUnit.MILLISECONDS); }
-                        catch (RejectedExecutionException ignored) {}
-                    }
-                }
-            });
-        } catch (RejectedExecutionException busy) {
-            queuedVideoPeers.remove(peer.nodeId);
-            peer.videoRetryAfterMs = System.currentTimeMillis() + 5000L;
-            try { socketWatchdog.schedule(() -> triggerInstantSync(false), 5000L, TimeUnit.MILLISECONDS); }
-            catch (RejectedExecutionException ignored) {}
-        }
+        // BlueTube has been removed. Clear any transient legacy queue state so
+        // no old manifest or stale peer entry can schedule a video transfer.
+        if (peer == null) return;
+        peer.pendingVideoDownloads = Collections.emptyList();
+        peer.pendingVideoUploads = Collections.emptyList();
+        peer.pendingVideoDownloadInfo = Collections.emptyMap();
     }
 
     private void schedulePeerSyncs(boolean force) {
@@ -2395,7 +2152,7 @@ public class MeshService extends Service {
                 for (int i = 0; i < serverNeededCount; i++) {
                     String path = dis.readUTF();
                     if (!isSafeRelativeAssetPath(path)) return L2capResult.RETRY;
-                    serverNeededFiles.add(path);
+                    if (isMeshShareableAssetPath(path)) serverNeededFiles.add(path);
                 }
                 List<String> serverNeededVideos = new ArrayList<>();
                 if (remoteRoot.optInt("_protocol", 1) >= 3) {
@@ -2404,7 +2161,8 @@ public class MeshService extends Service {
                     for (int i = 0; i < videoCount; i++) {
                         String path = dis.readUTF();
                         if (!isSafeRelativeAssetPath(path) || !isDeferredVideoAssetPath(path)) return L2capResult.RETRY;
-                        serverNeededVideos.add(path);
+                        // Deliberately consume but never queue legacy BlueTube assets.
+
                     }
                 }
                 guard.touch();
@@ -2412,8 +2170,7 @@ public class MeshService extends Service {
                 List<String> localNeededAll = getMissingAssetPaths(remoteRoot);
                 List<String> localNeeded = remoteRoot.optInt("_protocol", 1) >= 3
                         ? filterVideoPaths(localNeededAll, false) : localNeededAll;
-                List<String> localNeededVideos = remoteRoot.optInt("_protocol", 1) >= 3
-                        ? filterVideoPaths(localNeededAll, true) : Collections.emptyList();
+                List<String> localNeededVideos = Collections.emptyList();
                 if (remoteRoot.optInt("_protocol", 1) >= 3) {
                     peer.pendingVideoDownloads = new ArrayList<>(localNeededVideos);
                     peer.pendingVideoUploads = new ArrayList<>(serverNeededVideos);
@@ -2450,7 +2207,7 @@ public class MeshService extends Service {
                     File tmp = new File(dir, parts[1] + ".part." + nodeId + "." + transferSequence.incrementAndGet());
                     ReentrantLock lock = assetLock(relativePath);
                     lock.lock();
-                    String videoKey = beginVideoTransfer(parts[0], parts[1], totalLength);
+                    String assetKey = beginAssetTransfer(parts[0], parts[1], totalLength);
                     boolean saved = false;
                     try {
                         try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp))) {
@@ -2464,7 +2221,7 @@ public class MeshService extends Service {
                                 remaining -= n;
                                 received += n;
                                 guard.touch();
-                                updateVideoTransfer(videoKey, received);
+                                updateAssetTransfer(assetKey, received);
                             }
                             output.flush();
                         }
@@ -2477,7 +2234,7 @@ public class MeshService extends Service {
                             logEvent("L2CAP_CLI", "Received " + relativePath + " (" + totalLength + "B)");
                         }
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                         if (!saved) tmp.delete();
                         lock.unlock();
                     }
@@ -2502,7 +2259,7 @@ public class MeshService extends Service {
                     dos.writeUTF(parts[0]);
                     dos.writeUTF(parts[1]);
                     dos.writeLong(source.length());
-                    String videoKey = beginVideoTransfer(parts[0], parts[1], source.length());
+                    String assetKey = beginAssetTransfer(parts[0], parts[1], source.length());
                     try (InputStream input = new BufferedInputStream(new FileInputStream(source))) {
                         byte[] buffer = new byte[65536];
                         long sent = 0L;
@@ -2511,10 +2268,10 @@ public class MeshService extends Service {
                             dos.write(buffer, 0, n);
                             sent += n;
                             guard.touch();
-                            updateVideoTransfer(videoKey, sent);
+                            updateAssetTransfer(assetKey, sent);
                         }
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                     }
                     dos.flush();
                     guard.touch();
@@ -2721,11 +2478,11 @@ public class MeshService extends Service {
 
                     ReentrantLock lock = assetLock(path);
                     lock.lock();
-                    String videoKey = beginVideoTransfer(parts[0], parts[1], length);
+                    String assetKey = beginAssetTransfer(parts[0], parts[1], length);
                     boolean saved = false;
                     boolean accepted = false;
                     try {
-                        updateVideoTransfer(videoKey, offset);
+                        updateAssetTransfer(assetKey, offset);
                         long remaining = chunkLength;
                         long received = offset;
                         if (remaining > 0L) {
@@ -2739,7 +2496,7 @@ public class MeshService extends Service {
                                     remaining -= n;
                                     received += n;
                                     guard.touch();
-                                    updateVideoTransfer(videoKey, received);
+                                    updateAssetTransfer(assetKey, received);
                                 }
                                 output.flush();
                                 raw.getFD().sync();
@@ -2766,7 +2523,7 @@ public class MeshService extends Service {
                             }
                         }
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                         lock.unlock();
                     }
                     dos.writeBoolean(accepted);
@@ -2791,9 +2548,9 @@ public class MeshService extends Service {
                     File source = new File(new File(siteRoot, parts[0]), parts[1]);
                     boolean sourceMatches = source.isFile() && source.length() == upload.length
                             && getFileCrc32(source, upload.path) == upload.crc32;
-                    String videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
+                    String assetKey = beginAssetTransfer(parts[0], parts[1], upload.length);
                     try {
-                        updateVideoTransfer(videoKey, offset);
+                        updateAssetTransfer(assetKey, offset);
                         long remaining = chunkLength;
                         long sent = offset;
                         if (sourceMatches) {
@@ -2807,7 +2564,7 @@ public class MeshService extends Service {
                                     remaining -= n;
                                     sent += n;
                                     guard.touch();
-                                    updateVideoTransfer(videoKey, sent);
+                                    updateAssetTransfer(assetKey, sent);
                                 }
                             }
                         } else {
@@ -2818,7 +2575,7 @@ public class MeshService extends Service {
                                 remaining -= n;
                                 sent += n;
                                 guard.touch();
-                                updateVideoTransfer(videoKey, sent);
+                                updateAssetTransfer(assetKey, sent);
                             }
                         }
                         dos.flush();
@@ -2828,7 +2585,7 @@ public class MeshService extends Service {
                         if (sourceMatches && accepted && serverComplete) completedUploads.add(upload.path);
                         else if (!accepted || !sourceMatches) allOk = false;
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                     }
                 }
 
@@ -2968,7 +2725,7 @@ public class MeshService extends Service {
                     File tmp = new File(dir, parts[1] + ".video.part." + nodeId + "." + transferSequence.incrementAndGet());
                     ReentrantLock lock = assetLock(path);
                     lock.lock();
-                    String videoKey = beginVideoTransfer(parts[0], parts[1], length);
+                    String assetKey = beginAssetTransfer(parts[0], parts[1], length);
                     boolean saved = false;
                     try {
                         try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp), VIDEO_IO_BUFFER_BYTES)) {
@@ -2982,7 +2739,7 @@ public class MeshService extends Service {
                                 remaining -= n;
                                 received += n;
                                 guard.touch();
-                                updateVideoTransfer(videoKey, received);
+                                updateAssetTransfer(assetKey, received);
                             }
                             output.flush();
                         }
@@ -2995,7 +2752,7 @@ public class MeshService extends Service {
                             logEvent("VIDEO", "Received " + path + " (" + length + "B)");
                         }
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                         if (!saved) tmp.delete();
                         lock.unlock();
                     }
@@ -3009,7 +2766,7 @@ public class MeshService extends Service {
                     File source = new File(new File(siteRoot, parts[0]), parts[1]);
                     boolean sourceMatches = source.isFile() && source.length() == upload.length
                             && getFileCrc32(source, upload.path) == upload.crc32;
-                    String videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
+                    String assetKey = beginAssetTransfer(parts[0], parts[1], upload.length);
                     try {
                         if (sourceMatches) {
                             try (InputStream input = new BufferedInputStream(new FileInputStream(source), VIDEO_IO_BUFFER_BYTES)) {
@@ -3020,7 +2777,7 @@ public class MeshService extends Service {
                                     dos.write(buffer, 0, n);
                                     copied += n;
                                     guard.touch();
-                                    updateVideoTransfer(videoKey, copied);
+                                    updateAssetTransfer(assetKey, copied);
                                 }
                             }
                         } else {
@@ -3038,7 +2795,7 @@ public class MeshService extends Service {
                         guard.touch();
                         sourceMatches = sourceMatches && serverSaved;
                     } finally {
-                        finishVideoTransfer(videoKey);
+                        finishAssetTransfer(assetKey);
                     }
                     if (sourceMatches) completedUploads.add(upload.path);
                     else allOk = false;
@@ -3111,7 +2868,7 @@ public class MeshService extends Service {
             if (requestedByRemote != null) {
                 for (int i = 0; i < Math.min(requestedByRemote.length(), MAX_SYNC_ASSETS); i++) {
                     String path = requestedByRemote.optString(i, "");
-                    if (isSafeRelativeAssetPath(path)) serverNeeded.add(path);
+                    if (isMeshShareableAssetPath(path)) serverNeeded.add(path);
                 }
             }
             boolean allTransfersOk = true;
@@ -3135,7 +2892,7 @@ public class MeshService extends Service {
                 File tmp = new File(dir, parts[1] + ".part." + nodeId + "." + transferSequence.incrementAndGet());
                 ReentrantLock lock = assetLock(relativePath);
                 lock.lock();
-                String videoKey = beginVideoTransfer(parts[0], parts[1], data.length);
+                String assetKey = beginAssetTransfer(parts[0], parts[1], data.length);
                 boolean saved = false;
                 try {
                     try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp))) {
@@ -3149,7 +2906,7 @@ public class MeshService extends Service {
                         markStateDirty();
                     }
                 } finally {
-                    finishVideoTransfer(videoKey);
+                    finishAssetTransfer(assetKey);
                     if (!saved) tmp.delete();
                     lock.unlock();
                 }
@@ -3181,9 +2938,10 @@ public class MeshService extends Service {
         TreeSet<String> paths = new TreeSet<>();
         dbLock.lock();
         try {
-            collectReferencedFromCol("videos", "thumbName", "media", paths);
+            // Active asset sync is intentionally limited to BlueGram photos and
+            // user-shared Vault files. Legacy BlueTube rows/files remain untouched
+            // on disk, but are no longer advertised or transferred by the mesh.
             collectReferencedFromCol("posts", "imageName", "social", paths);
-            collectReferencedFromCol("videos", "fileName", "media", paths);
             collectReferencedFromCol("files", "fileName", "vault", paths);
         } finally {
             dbLock.unlock();
@@ -3302,7 +3060,7 @@ public class MeshService extends Service {
                 if (kv.startsWith("name=")) name = safeAssetName(Uri.decode(kv.substring(5)));
                 if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
             }
-            if (!isAllowedAssetFolder(folder) || !isSafeAssetName(name)) return new byte[0];
+            if (!isSafeAssetName(name) || !isMeshShareableAssetPath(folder + "/" + name)) return new byte[0];
             String relativePath = folder + "/" + name;
             File file = new File(new File(siteRoot, folder), name);
             if ("GET".equals(method)) {
@@ -4028,7 +3786,7 @@ public class MeshService extends Service {
         for (String collection : new String[]{"users", "posts", "videos", "files", "tools", "bulletins"}) {
             root.put(collection, new JSONArray());
         }
-        root.put("_protocol", 5);
+        root.put("_protocol", 6);
         root.put("_originNodeId", nodeId);
         root.put("_stateHash", Integer.toHexString(computeStateFingerprint()));
         return root;
@@ -4294,7 +4052,7 @@ public class MeshService extends Service {
             JSONObject item = assets.optJSONObject(i);
             if (item == null) continue;
             String path = item.optString("path", "");
-            if (!isSafeRelativeAssetPath(path)) continue;
+            if (!isMeshShareableAssetPath(path)) continue;
             long size = item.optLong("size", -1L);
             long crc = item.optLong("crc32", -1L);
             if (size <= 0L || size > MAX_HTTP_UPLOAD_BYTES || crc < 0L) continue;
@@ -4307,6 +4065,16 @@ public class MeshService extends Service {
         if (path == null) return false;
         String[] parts = path.split("/", 2);
         return parts.length == 2 && isAllowedAssetFolder(parts[0]) && isSafeAssetName(parts[1]);
+    }
+
+    private boolean isMeshShareableAssetPath(String path) {
+        if (!isSafeRelativeAssetPath(path)) return false;
+        String[] parts = path.split("/", 2);
+        // Only BlueGram photo assets and user-shared Files/Vault assets are
+        // distributed. The legacy media/ folder belongs to the retired BlueTube
+        // feature and is never advertised, requested, or transferred.
+        return ("social".equals(parts[0]) || "vault".equals(parts[0]))
+                && !isVideoAssetName(parts[1]);
     }
 
     private long getFileCrc32(File file, String cacheKey) {
@@ -4443,10 +4211,12 @@ public class MeshService extends Service {
             if (reqLine.length < 2) return;
             String method = reqLine[0], rawUrl = reqLine[1];
             String rangeHdr = null;
+            String requestContentType = "";
             try {
                 for (String h : lines) {
                     String low = h.toLowerCase(Locale.US);
                     if (low.startsWith("content-length:")) cLen = Integer.parseInt(h.substring(h.indexOf(':') + 1).trim());
+                    if (low.startsWith("content-type:")) requestContentType = h.substring(h.indexOf(':') + 1).trim().toLowerCase(Locale.US);
                     if (low.startsWith("range:")) rangeHdr = h.substring(6).trim();
                 }
             } catch (NumberFormatException e) {
@@ -4471,8 +4241,12 @@ public class MeshService extends Service {
                     if (kv.startsWith("name=")) name = safeAssetName(Uri.decode(kv.substring(5)));
                     if (kv.startsWith("folder=")) folder = kv.substring(7).replaceAll("[^a-zA-Z0-9_-]", "");
                 }
-                if (!isAllowedAssetFolder(folder) || name == null || cLen <= 0) {
+                if (!("social".equals(folder) || "vault".equals(folder)) || name == null || cLen <= 0) {
                     sendJson(out, "{\"ok\":false,\"error\":\"Invalid upload destination or empty file\"}");
+                    return;
+                }
+                if (isVideoAssetName(name) || requestContentType.startsWith("video/")) {
+                    sendJson(out, "{\"ok\":false,\"error\":\"Video uploads are disabled. Share pictures, music or documents instead.\"}");
                     return;
                 }
                 File dir = new File(siteRoot, folder);
@@ -4581,22 +4355,15 @@ public class MeshService extends Service {
                 st.put("peerCount", peers.size());
                 st.put("activeSyncCount", activeSyncSessions.get());
                 st.put("syncQueueDepth", outboundSyncExecutor.getQueue().size());
-                long videoDone = 0L, videoTotal = 0L;
-                for (TransferProgress progress : activeVideoTransfers.values()) {
-                    videoDone += progress.completed;
-                    videoTotal += progress.total;
+                long fileDone = 0L, fileTotal = 0L;
+                for (TransferProgress progress : activeAssetTransfers.values()) {
+                    fileDone += progress.completed;
+                    fileTotal += progress.total;
                 }
-                st.put("videoSyncActive", !activeVideoTransfers.isEmpty());
-                st.put("videoSyncCount", activeVideoTransfers.size());
-                st.put("videoQueueDepth", Math.max(0, queuedVideoPeers.size() - videoSyncExecutor.getActiveCount()) + videoSyncExecutor.getQueue().size());
-                int pendingVideoAssets = 0;
-                for (PeerNode pendingPeer : peers.values()) {
-                    pendingVideoAssets += pendingPeer.pendingVideoDownloads.size() + pendingPeer.pendingVideoUploads.size();
-                }
-                st.put("videoPendingAssets", pendingVideoAssets);
-                st.put("videoSessionsActive", videoSyncExecutor.getActiveCount());
-                st.put("videoBytesDone", videoDone);
-                st.put("videoBytesTotal", videoTotal);
+                st.put("fileSyncActive", !activeAssetTransfers.isEmpty());
+                st.put("fileSyncCount", activeAssetTransfers.size());
+                st.put("fileBytesDone", fileDone);
+                st.put("fileBytesTotal", fileTotal);
                 st.put("psm", myL2capPsm);
                 st.put("status", syncStatus);
                 st.put("err", lastError);
@@ -4627,13 +4394,10 @@ public class MeshService extends Service {
                 dbg.put("activeOutbound", activeOutboundSyncs.get());
                 dbg.put("activeInbound", activeInboundSyncs.get());
                 dbg.put("syncQueueDepth", outboundSyncExecutor.getQueue().size());
-                dbg.put("videoQueueDepth", Math.max(0, queuedVideoPeers.size() - videoSyncExecutor.getActiveCount()) + videoSyncExecutor.getQueue().size());
-                int pendingVideoAssets = 0;
-                for (PeerNode pendingPeer : peers.values()) {
-                    pendingVideoAssets += pendingPeer.pendingVideoDownloads.size() + pendingPeer.pendingVideoUploads.size();
-                }
-                dbg.put("videoPendingAssets", pendingVideoAssets);
-                dbg.put("videoSessionsActive", videoSyncExecutor.getActiveCount());
+                dbg.put("activeFileTransfers", activeAssetTransfers.size());
+                long debugFileBytes = 0L;
+                for (TransferProgress progress : activeAssetTransfers.values()) debugFileBytes += progress.completed;
+                dbg.put("fileBytesTransferred", debugFileBytes);
                 dbg.put("trackedPeers", peers.size());
                 dbg.put("lastError", lastError);
 
@@ -4727,12 +4491,33 @@ public class MeshService extends Service {
                 if ("POST".equals(method)) {
                     String payload = new String(body, StandardCharsets.UTF_8).trim();
                     String keyField = col.equals("users") ? "u" : "id";
-                    dbLock.lock();
+                    boolean saved = false;
                     try {
-                        if (payload.startsWith("[")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), payload, keyField));
-                        else if (payload.startsWith("{")) writeDbRaw(col, mergeCollectionJson(readDbRaw(col), "[" + payload + "]", keyField));
-                    } finally {
-                        dbLock.unlock();
+                        String incoming;
+                        if (payload.startsWith("[")) {
+                            new JSONArray(payload); // Reject malformed JSON before touching the stored collection.
+                            incoming = payload;
+                        } else if (payload.startsWith("{")) {
+                            new JSONObject(payload); // A single action/record is normalized into a one-row collection.
+                            incoming = "[" + payload + "]";
+                        } else {
+                            sendJson(out, "{\"ok\":false,\"error\":\"Invalid database update payload.\"}");
+                            return;
+                        }
+                        dbLock.lock();
+                        try {
+                            String merged = mergeCollectionJson(readDbRaw(col), incoming, keyField);
+                            saved = writeDbRaw(col, merged);
+                        } finally {
+                            dbLock.unlock();
+                        }
+                    } catch (JSONException invalid) {
+                        sendJson(out, "{\"ok\":false,\"error\":\"Invalid database JSON.\"}");
+                        return;
+                    }
+                    if (!saved) {
+                        sendJson(out, "{\"ok\":false,\"error\":\"Could not save this update on the device.\"}");
+                        return;
                     }
                     logEvent("DB_WRITE", "Updated collection '" + col + "'");
                     updateBeaconAdvertisement(computeStateFingerprint(), false);
@@ -4775,7 +4560,7 @@ public class MeshService extends Service {
                 return;
             }
             if (target.exists() && target.isFile()) {
-                String mime = mimeTypeForPath(rel);
+                String mime = mimeTypeForServedAsset(rel);
 
                 long fileLen = target.length();
                 if (rangeHdr != null && rangeHdr.startsWith("bytes=") && fileLen > 0) {
@@ -4884,6 +4669,42 @@ public class MeshService extends Service {
         }
     }
 
+    private String mimeTypeForServedAsset(String path) {
+        String fallback = mimeTypeForPath(path);
+        if (path == null) return fallback;
+        String[] parts = path.split("/", 2);
+        if (parts.length != 2) return fallback;
+        String collection;
+        String storedNameField;
+        String storedMimeField;
+        if ("social".equals(parts[0])) {
+            collection = "posts";
+            storedNameField = "imageName";
+            storedMimeField = "imageMime";
+        } else if ("vault".equals(parts[0])) {
+            collection = "files";
+            storedNameField = "fileName";
+            storedMimeField = "mimeType";
+        } else {
+            return fallback;
+        }
+        try {
+            JSONArray records = new JSONArray(readDbRaw(collection));
+            for (int i = 0; i < records.length(); i++) {
+                JSONObject record = records.optJSONObject(i);
+                if (record == null || record.optBoolean("deleted", false)) continue;
+                if (!parts[1].equals(record.optString(storedNameField, ""))) continue;
+                String candidate = record.optString(storedMimeField, "").trim().toLowerCase(Locale.US);
+                // MIME metadata is supplied by the selected file, but validate it
+                // before placing it in an HTTP header. It helps Android WebView
+                // play extensionless audio and preview images without touching bytes.
+                if ((candidate.startsWith("image/") || candidate.startsWith("audio/"))
+                        && candidate.matches("[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+")) return candidate;
+            }
+        } catch (JSONException ignored) {}
+        return fallback;
+    }
+
     private static String mimeTypeForPath(String path) {
         String lower = path == null ? "" : path.toLowerCase(Locale.US);
         if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html; charset=utf-8";
@@ -4896,11 +4717,21 @@ public class MeshService extends Service {
         if (lower.endsWith(".webm")) return "video/webm";
         if (lower.endsWith(".mov")) return "video/quicktime";
         if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".m4a") || lower.endsWith(".m4p")) return "audio/mp4";
+        if (lower.endsWith(".aac")) return "audio/aac";
         if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".ogg") || lower.endsWith(".oga") || lower.endsWith(".opus")) return "audio/ogg";
+        if (lower.endsWith(".flac")) return "audio/flac";
+        if (lower.endsWith(".aiff") || lower.endsWith(".aif")) return "audio/aiff";
+        if (lower.endsWith(".weba")) return "audio/webm";
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
         if (lower.endsWith(".gif")) return "image/gif";
         if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".bmp")) return "image/bmp";
+        if (lower.endsWith(".avif")) return "image/avif";
+        if (lower.endsWith(".heic")) return "image/heic";
+        if (lower.endsWith(".heif")) return "image/heif";
         if (lower.endsWith(".svg")) return "image/svg+xml";
         if (lower.endsWith(".ico")) return "image/x-icon";
         return "application/octet-stream";
@@ -4979,7 +4810,6 @@ public class MeshService extends Service {
         String navHtml =
             "<div class='hdr'>" +
             "<div class='tabs'>" +
-            "<a id='t_tube' class='pill' href='/index.html'>BlueTube</a>" +
             "<a id='t_gram' class='pill' href='/social.html'>BlueGram</a>" +
             "<a id='t_vault' class='pill' href='/vault.html'>Files</a>" +
             "<a id='t_tools' class='pill' href='/tools.html'>Tools</a>" +
@@ -4990,7 +4820,7 @@ public class MeshService extends Service {
             "<div id='syncBadge' class='sync-pill' onclick='handleSyncTap()'><span class='dot'></span><span id='syncTxt'>Scanning...</span></div>" +
             "</div></div>" +
             "<div id='bleBanner' class='alert-bar'><span id='bleMsg' style='user-select:text'>Checking mesh radio...</span><div style='display:flex;gap:6px'><div id='bleFixBtn' class='pill r' style='padding:6px 11px;font-size:11px' onclick='fixBleIssue()'>Fix</div><a class='pill' style='padding:6px 10px;font-size:11px' href='/debug.html'>Logs</a></div></div>" +
-            "<div id='meshSyncDialog' class='mesh-sync-dialog' role='status' aria-live='polite'><div class='mesh-sync-icon'>⇄</div><div class='mesh-sync-copy'><b>Syncing video</b><small id='meshSyncSub'>Updating video from nearby devices…</small><div class='mesh-sync-track'><i id='meshSyncBar'></i></div><small id='meshSyncMeta'>Nearby device transfer • Keep Bluetooth on</small></div></div>";
+            "<div id='meshSyncDialog' class='mesh-sync-dialog' role='status' aria-live='polite'><div class='mesh-sync-icon'>⇄</div><div class='mesh-sync-copy'><b>Syncing shared files</b><small id='meshSyncSub'>Sharing original photos, music and documents with nearby devices…</small><div class='mesh-sync-track'><i id='meshSyncBar'></i></div><small id='meshSyncMeta'>Nearby device transfer • Keep Bluetooth on</small></div></div>";
 
         String statusJs =
             "window._lastSt={};" +
@@ -4998,75 +4828,22 @@ public class MeshService extends Service {
             "window.onerror=function(m,u,l){fetch('/api/log',{method:'POST',body:m+' (line '+l+')'}).catch(()=>{});};" +
             "window.addEventListener('unhandledrejection',function(e){fetch('/api/log',{method:'POST',body:'Promise: '+(e.reason&&e.reason.message?e.reason.message:e.reason)}).catch(()=>{});});" +
             "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>t.style.display='none',2600);}" +
+            "async function saveCollectionRecord(col,record){const r=await fetch('/_bluedb/'+col,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(record)});let d;try{d=await r.json();}catch(e){const message='The device returned an invalid database response.';toast(message);throw new Error(message);}if(!r.ok||!d.ok){const message=d.error||'Could not save this change on the device.';toast(message);throw new Error(message);}return d;}" +
             "function refreshUsr(){const u=localStorage.getItem('bg_u');const ub=document.getElementById('usrBadge');if(ub)ub.textContent=u?('@'+u):'Sign In';}" +
             "function fixBleIssue(){const s=window._lastSt||{};if(!s.permsOk&&window.BlueBridge){BlueBridge.requestPermissions();}else if(!s.locOk&&window.BlueBridge){BlueBridge.openLocationSettings();}else if(!s.btOn&&window.BlueBridge){BlueBridge.enableBluetooth();}else{fetch('/api/radio/restart',{method:'POST'});toast('Restarting BLE radio...');}}" +
             "function handleSyncTap(){const s=window._lastSt||{};if(!s.permsOk||!s.btOn||!s.locOk){fixBleIssue();return;}fetch('/api/sync',{method:'POST'});toast('Node #'+s.nodeId+' • Peers: '+s.peerCount+(s.psm?' • L2CAP':' • GATT'));}" +
-            "async function pollStatus(){refreshUsr();try{const s=await(await fetch('/api/status')).json();window._lastSt=s;const b=document.getElementById('syncBadge');const videoActive=!!s.videoSyncActive,videoQueued=Number(s.videoQueueDepth||0)>0||Number(s.videoPendingAssets||0)>0;document.getElementById('syncTxt').textContent=videoActive?'Syncing video…':(videoQueued?'Video queued…':s.status);const hasErr=!!s.err;const busy=!!s.syncing||videoActive||videoQueued;const col=busy?'#f0883e':((s.permsOk&&s.btOn&&s.locOk&&s.bleActive&&!hasErr)?'#56d364':'#ff7b72');b.style.color=col;b.style.borderColor=col;const dialog=document.getElementById('meshSyncDialog');if(dialog){dialog.style.display=(videoActive||videoQueued)?'flex':'none';const done=Number(s.videoBytesDone||0),total=Number(s.videoBytesTotal||0);const pct=total>0?Math.max(2,Math.min(100,done/total*100)):6;document.getElementById('meshSyncBar').style.width=pct+'%';document.getElementById('meshSyncMeta').textContent=total>0?(Math.round(done/1048576*10)/10)+' / '+(Math.round(total/1048576*10)/10)+' MB':(videoQueued?(Number(s.videoPendingAssets||0)+' video item(s) waiting for a transfer slot'):'Preparing nearby video transfer');document.getElementById('meshSyncSub').textContent=videoActive?'Sending or receiving video in the background':('Video transfer queued ('+Number(s.videoPendingAssets||s.videoQueueDepth||0)+' item(s) waiting). Posts and likes take priority.');}const bn=document.getElementById('bleBanner');if(!s.permsOk){bn.style.display='flex';bleMsg.textContent='Nearby Devices permission required for offline BLE mesh.';bleFixBtn.textContent='Grant';}else if(!s.locOk){bn.style.display='flex';bleMsg.textContent='Location toggle must be ON for Android BLE scanning.';bleFixBtn.textContent='Location';}else if(!s.btOn){bn.style.display='flex';bleMsg.textContent='Bluetooth is OFF. Turn it on to sync with nearby phones.';bleFixBtn.textContent='Turn On';}else if(hasErr){bn.style.display='flex';bleMsg.textContent='Mesh Error: '+s.err;bleFixBtn.textContent='Restart';}else{bn.style.display='none';}}catch(e){}}" +
+            "async function pollStatus(){refreshUsr();try{const s=await(await fetch('/api/status')).json();window._lastSt=s;const b=document.getElementById('syncBadge');const fileActive=!!s.fileSyncActive;document.getElementById('syncTxt').textContent=fileActive?'Sharing files…':s.status;const hasErr=!!s.err;const busy=!!s.syncing||fileActive;const col=busy?'#f0883e':((s.permsOk&&s.btOn&&s.locOk&&s.bleActive&&!hasErr)?'#56d364':'#ff7b72');b.style.color=col;b.style.borderColor=col;const dialog=document.getElementById('meshSyncDialog');if(dialog){dialog.style.display=fileActive?'flex':'none';const done=Number(s.fileBytesDone||0),total=Number(s.fileBytesTotal||0);const pct=total>0?Math.max(2,Math.min(100,done/total*100)):6;document.getElementById('meshSyncBar').style.width=pct+'%';document.getElementById('meshSyncMeta').textContent=total>0?(Math.round(done/1048576*10)/10)+' / '+(Math.round(total/1048576*10)/10)+' MB':'Exchanging shared assets with nearby devices';document.getElementById('meshSyncSub').textContent='Photos, music and documents sync with nearby devices in the background. Keep Bluetooth on.';}const bn=document.getElementById('bleBanner');if(!s.permsOk){bn.style.display='flex';bleMsg.textContent='Nearby Devices permission required for offline BLE mesh.';bleFixBtn.textContent='Grant';}else if(!s.locOk){bn.style.display='flex';bleMsg.textContent='Location toggle must be ON for Android BLE scanning.';bleFixBtn.textContent='Location';}else if(!s.btOn){bn.style.display='flex';bleMsg.textContent='Bluetooth is OFF. Turn it on to sync with nearby phones.';bleFixBtn.textContent='Turn On';}else if(hasErr){bn.style.display='flex';bleMsg.textContent='Mesh Error: '+s.err;bleFixBtn.textContent='Restart';}else{bn.style.display='none';}}catch(e){}}" +
             "setInterval(pollStatus,1200);pollStatus();";
 
-        // 1. BlueTube (index.html)
-        String tubeHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss +
-            ".theater{background:linear-gradient(180deg,#0c1322,#070b13);border:1.5px solid #2d3d5c;border-radius:26px;padding:14px;margin-bottom:14px;box-shadow:0 16px 40px rgba(0,0,0,.75)}" +
-            ".stage{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:18px;overflow:hidden;border:1px solid rgba(255,255,255,.12)}" +
-            ".stage video{width:100%;height:100%;object-fit:contain;background:#000;display:block}" +
-            ".vgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:14px;margin-top:14px}" +
-            ".cap{background:linear-gradient(165deg,#151f33,#0b101b);border:1.5px solid #283650;border-radius:24px;padding:12px;box-shadow:0 10px 26px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.07);display:flex;flex-direction:column;justify-content:space-between}" +
-            ".scr{position:relative;width:100%;aspect-ratio:16/9;border-radius:16px;background-color:#090e18;background-size:cover;background-position:center;border:1px solid rgba(255,255,255,.14);overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;padding:10px}" +
-            ".crt{position:absolute;inset:0;background:repeating-linear-gradient(0deg,rgba(0,0,0,.2) 0,rgba(0,0,0,.2) 2px,transparent 2px,transparent 5px),radial-gradient(circle,transparent 52%,rgba(0,0,0,.58) 100%);pointer-events:none}" +
-            ".orb{width:48px;height:48px;border-radius:999px;background:rgba(248,81,73,.94);color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;margin:auto;box-shadow:0 0 22px rgba(248,81,73,.75);z-index:2;padding-left:3px}" +
-            ".bdg{background:rgba(5,8,15,.82);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.15);padding:3px 9px;border-radius:999px;font-size:10px;font-weight:700;color:#a5d6ff;font-family:monospace;z-index:2}" +
-            ".vtitle{margin:10px 0 4px;font-size:15px;font-weight:700;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}" +
-            ".vdesc{color:#8b949e;font-size:12.5px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}" +
-            "</style></head><body oncontextmenu='return false'>" + navHtml +
-            "<div id='th' class='theater' style='display:none'>" +
-            "<div class='stage'><video id='pl' controls playsinline></video></div>" +
-            "<div style='display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-top:12px'>" +
-            "<div><h3 id='nt' style='margin:0 0 4px;font-size:17px'></h3><div id='nm' style='color:#56d364;font-size:12px;font-family:monospace'></div></div>" +
-            "<div style='display:flex;gap:6px'><div id='spdBtn' class='pill' style='padding:6px 11px;font-size:11px' onclick='cycleSpd()'>1x</div><div class='pill r' style='padding:6px 12px;font-size:11px' onclick=\"pl.pause();th.style.display='none'\">Close</div></div>" +
-            "</div>" +
-            "<p id='nd' style='color:#c9d1d9;font-size:13px;margin:8px 0 0;line-height:1.45;user-select:text'></p>" +
-            "</div>" +
-            "<div class='card' style='margin-top:0'>" +
-            "<div style='display:flex;justify-content:space-between;align-items:center' onclick=\"upBox.style.display=upBox.style.display==='none'?'block':'none'\">" +
-            "<b style='font-size:14px'>+ Upload Video to BlueTube</b><span class='pill r' style='padding:5px 12px;font-size:11px'>New Video</span></div>" +
-            "<div id='upBox' style='display:none;margin-top:10px'>" +
-            "<input id='vt' placeholder='Video Title' onkeydown=\"if(event.key==='Enter')vd.focus()\">" +
-            "<input id='vd' placeholder='Description (Optional)'>" +
-            "<input type='file' id='vf' accept='video/*'>" +
-            "<div style='display:flex;align-items:center;gap:10px;margin-top:4px'><div class='pill r' onclick='up()'>Publish Video</div><span id='st' style='color:#56d364;font-size:12px'></span></div>" +
-            "</div></div>" +
-            "<div id='em' class='card' style='display:none;border-color:#58a6ff'>" +
-            "<h4 style='margin:0 0 6px'>Edit Video Details</h4>" +
-            "<input id='et' placeholder='Title'>" +
-            "<textarea id='ed' rows='2' placeholder='Description'></textarea>" +
-            "<div style='display:flex;gap:8px;margin-top:4px'><div class='pill g' onclick='saveEd()'>Save Changes</div><div class='pill' onclick=\"em.style.display='none'\">Cancel</div></div>" +
-            "</div>" +
-            "<input id='vSearch' placeholder='Search videos or @creators...' style='margin-top:12px' oninput='renderVids()'>" +
-            "<div id='vl' class='vgrid'></div><div id='toast' class='toast'></div>" +
-            "<script>t_tube.className='pill active-r';" + statusJs +
-            "let cu=localStorage.getItem('bg_u')||'guest',vids=[],readyMap={},thumbReadyMap={},eid='',lastJson='',spds=[1,1.5,2],si=0;" +
-            "pl.onerror=function(){toast('Video playback error: unsupported codec or incomplete file');};" +
-            "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
-            "function fmtSz(b){if(!b)return 'VIDEO';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
-            "function fmtDur(s){if(!s||isNaN(s))return '';const m=Math.floor(s/60),sec=Math.floor(s%60);return m+':'+(sec<10?'0':'')+sec;}" +
-            "function cycleSpd(){si=(si+1)%spds.length;pl.playbackRate=spds[si];spdBtn.textContent=spds[si]+'x';}" +
-            "function captureMeta(file){return new Promise(res=>{try{const v=document.createElement('video');const u=URL.createObjectURL(file);v.muted=true;v.playsInline=true;v.src=u;v.onloadeddata=()=>{v.currentTime=Math.min(0.6,(v.duration||1)/3);};v.onseeked=()=>{const dur=fmtDur(v.duration);const c=document.createElement('canvas');c.width=480;c.height=270;c.getContext('2d').drawImage(v,0,0,480,270);c.toBlob(blob=>{URL.revokeObjectURL(u);res({blob,dur});},'image/jpeg',0.72);};v.onerror=()=>{URL.revokeObjectURL(u);res({blob:null,dur:''});};setTimeout(()=>res({blob:null,dur:''}),3500);}catch(e){res({blob:null,dur:''});}});}" +
-            "async function up(){cu=localStorage.getItem('bg_u')||'guest';const f=vf.files[0];if(!f){toast('Select a video file first');return;}st.textContent='Publishing...';try{const ts=Date.now();const meta=await captureMeta(f);let thumbName='';if(meta.blob){thumbName='th_'+meshId()+'.jpg';await fetch('/_upload?folder=media&name='+encodeURIComponent(thumbName),{method:'POST',body:meta.blob});}const fn=meshId()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');const upRes=await(await fetch('/_upload?folder=media&name='+encodeURIComponent(fn),{method:'POST',body:f})).json();if(!upRes.ok)throw new Error('Upload failed');await fetch('/_bluedb/videos',{method:'POST',body:JSON.stringify({id:'v_'+meshId(),fileName:fn,thumbName:thumbName,owner:cu,title:vt.value.trim()||f.name,description:vd.value.trim()||'Shared on BlueTube',duration:meta.dur,sizeBytes:f.size,deleted:false,updatedAt:Date.now()})});vt.value='';vd.value='';vf.value='';st.textContent='';upBox.style.display='none';lastJson='';toast('Published to BlueTube');ld();}catch(e){st.textContent='';toast('Upload error: '+e.message);}}" +
-            "async function playV(id){const v=vids.find(x=>x.id===id);if(!v)return;const chk=await(await fetch('/api/ready?folder=media&name='+encodeURIComponent(v.fileName))).json();if(!chk.ready){toast('Video is syncing from nearby devices.');return;}th.style.display='block';pl.src='/media/'+encodeURIComponent(v.fileName);pl.load();pl.playbackRate=spds[si];pl.play().catch(e=>toast('Tap play on video: '+e.message));nt.textContent=v.title;nm.textContent='@'+v.owner+(v.duration?' \u2022 '+v.duration:'')+' \u2022 '+fmtSz(v.sizeBytes);nd.textContent=v.description||'';window.scrollTo({top:0,behavior:'smooth'});}" +
-            "function openEd(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;eid=id;et.value=v.title;ed.value=v.description||'';em.style.display='block';et.focus();}" +
-            "async function saveEd(){const v=vids.find(x=>x.id===eid);if(!v||v.owner!==cu)return;v.title=et.value.trim()||v.fileName;v.description=ed.value.trim();v.updatedAt=Date.now();em.style.display='none';await fetch('/_bluedb/videos',{method:'POST',body:JSON.stringify(v)});lastJson='';toast('Video updated');ld();}" +
-            "async function delV(id){const v=vids.find(x=>x.id===id);if(!v||v.owner!==cu)return;v.deleted=true;v.updatedAt=Date.now();await fetch('/_delete_file',{method:'POST',body:'media|'+v.fileName});if(v.thumbName)await fetch('/_delete_file',{method:'POST',body:'media|'+v.thumbName});await fetch('/_bluedb/videos',{method:'POST',body:JSON.stringify(v)});lastJson='';toast('Video deleted');ld();}" +
-            "function renderVids(){cu=localStorage.getItem('bg_u')||'guest';const q=(vSearch.value||'').toLowerCase().trim();const list=vids.slice().reverse().filter(v=>!v.deleted&&(!q||(v.title+v.description+v.owner).toLowerCase().includes(q)));vl.innerHTML=list.map(v=>{const ok=readyMap[v.fileName];const thOk=v.thumbName&&thumbReadyMap[v.thumbName];return `<div class='cap'><div><div class='scr' style=\"${thOk?`background-image:url('/media/${encodeURIComponent(v.thumbName)}')`:'background-image:radial-gradient(circle at 30% 30%,#273859,#0c111b)'}\" onclick=\"playV('${v.id}')\"><div class='crt'></div><div style='display:flex;justify-content:space-between'><span class='bdg'>BLUETUBE</span><span class='bdg'>${v.duration?v.duration+' \u2022 ':''}${fmtSz(v.sizeBytes)}</span></div><div class='orb'>\u25B6</div><div style='display:flex;justify-content:space-between'><span class='bdg'>@${esc(v.owner)}</span><span class='bdg' style='color:${ok?'#56d364':'#f0883e'}'>${ok?'PLAY READY':'SYNCING VIDEO'}</span></div></div><div class='vtitle' onclick=\"playV('${v.id}')\">${esc(v.title)}</div><div class='vdesc'>${esc(v.description)}</div></div>${v.owner===cu?`<div style='margin-top:10px;display:flex;gap:8px'><div class='pill' style='padding:6px 14px;font-size:11px' onclick=\"openEd('${v.id}')\">Edit</div><div class='pill r' style='padding:6px 14px;font-size:11px' onclick=\"delV('${v.id}')\">Delete</div></div>`:''}</div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e;grid-column:1/-1\">No videos yet. Tap + Upload Video to publish!</div>';}" +
-            "async function ld(){try{const raw=await(await fetch('/_bluedb/videos')).text();vids=JSON.parse(raw);let changed=(raw!==lastJson);lastJson=raw;for(const v of vids){if(v.deleted)continue;if(!readyMap[v.fileName]){const r=await(await fetch('/api/ready?folder=media&name='+encodeURIComponent(v.fileName))).json();if(r.ready){readyMap[v.fileName]=true;changed=true;}}if(v.thumbName&&!thumbReadyMap[v.thumbName]){const tr=await(await fetch('/api/ready?folder=media&name='+encodeURIComponent(v.thumbName))).json();if(tr.ready){thumbReadyMap[v.thumbName]=true;changed=true;}}}if(changed)renderVids();}catch(e){}}" +
-            "setInterval(ld,1200);ld();</script></body></html>";
+        // BlueTube was removed. Keep the old entry URL working by opening BlueGram.
+        String homeHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='refresh' content='0;url=/social.html'><title>BlueNet</title></head><body style='margin:0;background:#070b14;color:#edf2f7;font-family:system-ui;display:grid;place-items:center;min-height:100vh'><p>Opening BlueGram…</p><script>location.replace('/social.html');</script></body></html>";
 
         // 2. BlueGram Social (social.html)
         String socialHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
             "<style>" + sharedCss +
             ".av{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:999px;font-weight:800;font-size:16px;color:#05080f;margin-right:10px;flex-shrink:0;box-shadow:0 4px 12px rgba(0,0,0,.4)}" +
             ".cmt{background:rgba(5,8,15,.45);border:1px solid rgba(255,255,255,.06);padding:8px 12px;border-radius:14px;margin-top:6px;font-size:13px;display:flex;justify-content:space-between;align-items:center}" +
-            ".pimg{width:100%;max-height:340px;object-fit:cover;border-radius:18px;margin-top:10px;border:1px solid rgba(255,255,255,.1);display:block}" +
+            ".pimg{width:100%;max-height:520px;object-fit:contain;background:rgba(0,0,0,.16);border-radius:18px;margin-top:10px;border:1px solid rgba(255,255,255,.1);display:block}" +
             "</style></head><body oncontextmenu='return false'>" + navHtml +
             "<div class='card' id='lc' style='margin-top:0'>" +
             "<h3 style='margin:0 0 4px;font-size:16px'>BlueGram Account</h3>" +
@@ -5098,29 +4875,31 @@ public class MeshService extends Service {
             "let cu=localStorage.getItem('bg_u')||'',users=[],posts=[],imgReadyMap={},lastSnap='';" +
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
             "function logout(){cu='';localStorage.removeItem('bg_u');refreshUsr();renderProf();renderFeed();toast('Signed out');}" +
-            "function compressImgBlob(file){return new Promise(res=>{if(!file){res(null);return;}const u=URL.createObjectURL(file);const im=new Image();im.onload=()=>{const c=document.createElement('canvas');const max=720;const sc=Math.min(1,max/Math.max(im.width,im.height));c.width=Math.round(im.width*sc);c.height=Math.round(im.height*sc);c.getContext('2d').drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);c.toBlob(b=>res(b),'image/jpeg',0.72);};im.onerror=()=>{URL.revokeObjectURL(u);res(null);};im.src=u;});}" +
+            "function imageMime(n){const x=String(n||'').toLowerCase();if(x.endsWith('.png'))return 'image/png';if(x.endsWith('.webp'))return 'image/webp';if(x.endsWith('.gif'))return 'image/gif';if(x.endsWith('.avif'))return 'image/avif';if(x.endsWith('.heic'))return 'image/heic';if(x.endsWith('.heif'))return 'image/heif';if(x.endsWith('.bmp'))return 'image/bmp';if(x.endsWith('.svg'))return 'image/svg+xml';return 'image/jpeg';}" +
+            "function savePostImage(id){const post=posts.find(x=>String(x.id||'')===String(id||''));if(!post||!post.imageName)return;if(!imgReadyMap[post.imageName]){toast('Photo is still syncing from nearby devices');return;}if(window.BlueBridge){toast(BlueBridge.saveToDownloads('social',post.imageName,post.imageDisplayName||post.imageName,post.imageMime||imageMime(post.imageName)));return;}const a=document.createElement('a');a.href='/social/'+encodeURIComponent(post.imageName);a.download=post.imageDisplayName||post.imageName;document.body.appendChild(a);a.click();a.remove();}" +
+
             "async function auth(){const uv=u.value.trim().toLowerCase(),pv=p.value;if(!uv||!pv){toast('Enter username & passcode');return;}try{const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({u:uv,p:pv})});const a=await r.json();if(!a.ok){toast(a.error||'Could not sign in');return;}cu=uv;localStorage.setItem('bg_u',cu);p.value='';refreshUsr();lastSnap='';toast('Signed in as @'+cu);loadAll();}catch(e){toast('Authentication unavailable');}}" +
-            "async function saveProf(){const f=users.find(x=>x.u===cu);if(!f)return;f.displayName=dn.value.trim()||cu;f.badge=bg.value.trim()||'Member';f.bio=bi.value.trim();f.color=cl.value;f.updatedAt=Date.now();await fetch('/_bluedb/users',{method:'POST',body:JSON.stringify(f)});ep.style.display='none';lastSnap='';toast('Profile saved');loadAll();}" +
+            "async function saveProf(){const f=users.find(x=>x.u===cu);if(!f)return;f.displayName=dn.value.trim()||cu;f.badge=bg.value.trim()||'Member';f.bio=bi.value.trim();f.color=cl.value;f.updatedAt=Date.now();await saveCollectionRecord('users',f);ep.style.display='none';lastSnap='';toast('Profile saved and syncing');loadAll();}" +
             "function renderProf(){lc.style.display=cu?'none':'block';pc.style.display=cu?'block':'none';if(!cu)return;const f=users.find(x=>x.u===cu)||{displayName:cu,badge:'Member',bio:'',color:'#3fb950'};pav.style.background=f.color||'#3fb950';pav.textContent=(f.displayName||cu)[0].toUpperCase();ptit.textContent=(f.displayName||cu)+' (@'+cu+')';pbdg.textContent=f.badge||'Member';pbio.textContent=f.bio||'';dn.value=f.displayName||cu;bg.value=f.badge||'';bi.value=f.bio||'';cl.value=f.color||'#3fb950';}" +
-            "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}if(!pt.value.trim()&&!pimg.files[0]){toast('Write text or attach a photo');return;}const ts=Date.now();let imageName='';if(pimg.files[0]){const blob=await compressImgBlob(pimg.files[0]);if(blob){imageName='img_'+meshId()+'.jpg';await fetch('/_upload?folder=social&name='+encodeURIComponent(imageName),{method:'POST',body:blob});}}await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify({id:'p_'+meshId(),author:cu,text:pt.value.trim(),imageName:imageName,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()})});pt.value='';pimg.value='';imgLbl.textContent='';lastSnap='';toast('Published');loadAll();}" +
+            "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}const f=pimg.files[0];if(!pt.value.trim()&&!f){toast('Write text or attach a photo');return;}try{let imageName='';if(f){imageName='img_'+meshId()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');const ur=await fetch('/_upload?folder=social&name='+encodeURIComponent(imageName),{method:'POST',body:f});const ud=await ur.json();if(!ur.ok||!ud.ok)throw new Error(ud.error||'Photo upload failed');}await saveCollectionRecord('posts',{id:'p_'+meshId(),author:cu,text:pt.value.trim(),imageName:imageName,imageMime:f?(f.type||''):'',imageDisplayName:f?f.name:'',time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()});pt.value='';pimg.value='';imgLbl.textContent='';lastSnap='';toast('Photo published in its original format');loadAll();}catch(e){toast('Publish failed: '+e.message);}}" +
             "const likeBusy=new Set();async function likeP(id,el){if(!cu){toast('Sign in to like');return;}id=String(id||'');if(!id||likeBusy.has(id))return;const post=posts.find(x=>String(x.id||'')===id);if(!post){toast('Post not found. Refresh BlueGram and try again.');return;}const liked=!(Array.isArray(post.likes)&&post.likes.includes(cu));const oldLabel=el?el.textContent:'';likeBusy.add(id);if(el){el.style.pointerEvents='none';el.style.opacity='.55';el.textContent='Saving…';}try{let data=null,lastFailure=null;for(let attempt=0;attempt<2;attempt++){try{const response=await fetch('/api/post/like',{method:'POST',headers:{'Content-Type':'application/json; charset=UTF-8','Accept':'application/json'},cache:'no-store',body:JSON.stringify({postId:id,username:cu,liked:liked})});const raw=await response.text();try{data=JSON.parse(raw);}catch(parseError){throw new Error('BlueGram returned an invalid response. Please refresh and retry.');}if(!response.ok||!data.ok)throw new Error(data.error||('Like request failed ('+response.status+').'));lastFailure=null;break;}catch(e){lastFailure=e;if(attempt===0){await new Promise(resolve=>setTimeout(resolve,300));continue;}}}if(lastFailure)throw lastFailure;const current=posts.find(x=>String(x.id||'')===id);if(current)current.likes=Array.isArray(data.likes)?data.likes:current.likes;lastSnap='';renderFeed();loadAll();}catch(e){const message=e&&e.message?e.message:'Could not update the like. Please retry.';toast(message);fetch('/api/log',{method:'POST',body:'BlueGram like failed for '+id+': '+message}).catch(()=>{});}finally{likeBusy.delete(id);if(el){el.style.pointerEvents='';el.style.opacity='';el.textContent=oldLabel;}}}" +
-            "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+meshId(),updatedAt:Date.now(),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
-            "async function delCmt(pid,cid){const p=posts.find(x=>x.id===pid);if(!p||!p.comments)return;const c=p.comments.find(x=>x.cid===cid&&x.author===cu);if(!c)return;c.deleted=true;c.updatedAt=Date.now();p.updatedAt=c.updatedAt;await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
-            "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();if(p.imageName)await fetch('/_delete_file',{method:'POST',body:'social|'+p.imageName});await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';toast('Post deleted');loadAll();}" +
-            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);const imgOk=p.imageName&&imgReadyMap[p.imageName];return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(p.text)}</p>`:''}${p.imageName?(imgOk?`<img class='pimg' src='/social/${encodeURIComponent(p.imageName)}'>`:`<div style='margin-top:10px;padding:12px;border-radius:16px;background:rgba(255,255,255,.04);color:#f0883e;font-size:12px'>Syncing photo from mesh...</div>`):''}<div style='display:flex;gap:8px;margin-top:10px'><div class='pill ${lk?'liked':''}' data-post=\"${esc(p.id||'')}\" onclick=\"likeP(this.dataset.post,this)\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).filter(c=>!c.deleted).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Write a comment...' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet. Share the first post!</div>';}" +
+            "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+meshId(),updatedAt:Date.now(),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await saveCollectionRecord('posts',p);lastSnap='';loadAll();}" +
+            "async function delCmt(pid,cid){const p=posts.find(x=>x.id===pid);if(!p||!p.comments)return;const c=p.comments.find(x=>x.cid===cid&&x.author===cu);if(!c)return;c.deleted=true;c.updatedAt=Date.now();p.updatedAt=c.updatedAt;await saveCollectionRecord('posts',p);lastSnap='';loadAll();}" +
+            "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();try{await saveCollectionRecord('posts',p);if(p.imageName)await fetch('/_delete_file',{method:'POST',body:'social|'+p.imageName});lastSnap='';toast('Post deleted and syncing');loadAll();}catch(e){p.deleted=false;toast('Delete failed: '+e.message);}}" +
+            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);const imgOk=p.imageName&&imgReadyMap[p.imageName];return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(p.text)}</p>`:''}${p.imageName?(imgOk?`<img class='pimg' src='/social/${encodeURIComponent(p.imageName)}' alt='Photo shared by @${esc(p.author)}'><div style='display:flex;justify-content:flex-end;margin-top:7px'><div class='pill' data-post='${esc(p.id||'')}' onclick='savePostImage(this.dataset.post)'>Download photo</div></div>`:`<div style='margin-top:10px;padding:12px;border-radius:16px;background:rgba(255,255,255,.04);color:#f0883e;font-size:12px'>Syncing photo from mesh...</div>`):''}<div style='display:flex;gap:8px;margin-top:10px'><div class='pill ${lk?'liked':''}' data-post=\"${esc(p.id||'')}\" onclick=\"likeP(this.dataset.post,this)\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).filter(c=>!c.deleted).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Write a comment...' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet. Share the first post!</div>';}" +
             "async function loadAll(){try{const uRaw=await(await fetch('/_bluedb/users')).text();const pRaw=await(await fetch('/_bluedb/posts')).text();let changed=(uRaw+pRaw!==lastSnap);lastSnap=uRaw+pRaw;users=JSON.parse(uRaw);posts=JSON.parse(pRaw);for(const p of posts){if(!p.deleted&&p.imageName&&!imgReadyMap[p.imageName]){const r=await(await fetch('/api/ready?folder=social&name='+encodeURIComponent(p.imageName))).json();if(r.ready){imgReadyMap[p.imageName]=true;changed=true;}}}if(changed){renderProf();renderFeed();}}catch(e){}}" +
             "setInterval(loadAll,1200);loadAll();</script></body></html>";
 
         // 3. BlueVault - Files & Information Hub (vault.html)
         String vaultHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-            "<style>" + sharedCss + "</style></head><body oncontextmenu='return false'>" + navHtml +
+            "<style>" + sharedCss + ".vault-preview-img{display:block;width:100%;max-height:360px;object-fit:contain;background:rgba(0,0,0,.18);border:1px solid rgba(255,255,255,.08);border-radius:16px;margin-top:12px}.vault-audio{display:block;width:100%;margin-top:12px;filter:sepia(.12) saturate(.9)}" + "</style></head><body oncontextmenu='return false'>" + navHtml +
             "<div class='card' style='margin-top:0'>" +
             "<h3 style='margin:0 0 4px;font-size:16px'>Share Files & Information</h3>" +
-            "<div style='color:#8b949e;font-size:12px;margin-bottom:8px'>Share any APK, PDF, ZIP, audio, document, or info note across every device automatically.</div>" +
+            "<div style='color:#8b949e;font-size:12px;margin-bottom:8px'>Share original pictures, music and documents with nearby BlueNet devices. Images and music keep their original file bytes. Video sharing is disabled.</div>" +
             "<input id='ft' placeholder='Title / Topic'>" +
             "<textarea id='fn' rows='2' placeholder='Information, guide, credentials, or description...'></textarea>" +
             "<input type='file' id='ff'>" +
-            "<div style='display:flex;align-items:center;gap:10px;margin-top:4px'><div class='pill' onclick='shareItem()'>Publish to Shared Vault</div><span id='vst' style='color:#56d364;font-size:12px'></span></div>" +
+            "<div style='display:flex;align-items:center;gap:10px;margin-top:4px'><div class='pill' onclick='shareItem()'>Share with nearby devices</div><span id='vst' style='color:#56d364;font-size:12px'></span></div>" +
             "</div>" +
             "<input id='fSearch' placeholder='Search files or info notes...' style='margin-top:12px' oninput='renderVault()'>" +
             "<div id='fl'></div><div id='toast' class='toast'></div>" +
@@ -5129,10 +4908,13 @@ public class MeshService extends Service {
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
             "function fmtSz(b){if(!b)return 'NOTE';return b>1048576?(b/1048576).toFixed(1)+'MB':Math.round(b/1024)+'KB';}" +
             "function extTag(n){if(!n||!n.includes('.'))return 'INFO';return n.split('.').pop().toUpperCase().slice(0,5);}" +
-            "async function shareItem(){cu=localStorage.getItem('bg_u')||'guest';const f=ff.files[0];if(!f&&!ft.value.trim()&&!fn.value.trim()){toast('Add a file or info note');return;}vst.textContent='Publishing...';try{let stored='',orig='',mime='',sz=0;if(f){stored=meshId()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');orig=f.name;mime=f.type||'application/octet-stream';sz=f.size;await fetch('/_upload?folder=vault&name='+encodeURIComponent(stored),{method:'POST',body:f});}await fetch('/_bluedb/files',{method:'POST',body:JSON.stringify({id:'f_'+meshId(),fileName:stored,displayName:orig,mimeType:mime,sizeBytes:sz,title:ft.value.trim()||orig||'Shared Info',note:fn.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()})});ft.value='';fn.value='';ff.value='';vst.textContent='';lastV='';toast('Published to all devices');ldV();}catch(e){vst.textContent='';toast('Share error: '+e.message);}}" +
-            "function saveDl(id){const x=items.find(i=>i.id===id);if(!x||!x.fileName)return;if(!fileReadyMap[x.fileName]){toast('File still syncing from mesh...');return;}if(window.BlueBridge){toast(BlueBridge.saveToDownloads('vault',x.fileName,x.displayName||x.fileName,x.mimeType));}else{window.open('/vault/'+encodeURIComponent(x.fileName));}}" +
-            "async function delF(id){const x=items.find(i=>i.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();if(x.fileName)await fetch('/_delete_file',{method:'POST',body:'vault|'+x.fileName});await fetch('/_bluedb/files',{method:'POST',body:JSON.stringify(x)});lastV='';toast('Deleted');ldV();}" +
-            "function renderVault(){cu=localStorage.getItem('bg_u')||'guest';const q=(fSearch.value||'').toLowerCase().trim();const list=items.slice().reverse().filter(x=>!x.deleted&&(!q||((x.title||'')+(x.note||'')+(x.owner||'')+(x.displayName||'')).toLowerCase().includes(q)));fl.innerHTML=list.map(x=>{const has=!!x.fileName;const ok=has&&fileReadyMap[x.fileName];return `<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;gap:8px'><b style='font-size:15px'>${esc(x.title)}</b><span style='font-family:monospace;font-size:10px;color:#a5d6ff;border:1px solid rgba(255,255,255,.15);border-radius:999px;padding:3px 9px'>${has?extTag(x.displayName||x.fileName):'INFO'} \u2022 ${fmtSz(x.sizeBytes)}</span></div>${x.note?`<div style='color:#c9d1d9;font-size:13px;margin-top:8px;white-space:pre-wrap;user-select:text'>${esc(x.note)}</div>`:''}<div style='color:#8b949e;font-size:11px;margin-top:8px'>@${esc(x.owner)}${has?(ok?` \u2022 <span style='color:#56d364'>READY</span>`:` \u2022 <span style='color:#f0883e'>SYNCING...</span>`):''}</div><div style='margin-top:10px;display:flex;gap:8px'>${has?`<div class='pill' data-i='${x.id}' style='padding:6px 14px;font-size:11px' onclick='saveDl(this.dataset.i)'>Save</div>`:''}${x.owner===cu?`<div class='pill r' data-i='${x.id}' style='padding:6px 14px;font-size:11px' onclick='delF(this.dataset.i)'>Delete</div>`:''}</div></div>`;}).join('')||`<div class='card' style='color:#8b949e'>Nothing shared yet. Publish a file or note above!</div>`;}" +
+            "async function shareItem(){cu=localStorage.getItem('bg_u')||'guest';const f=ff.files[0];if(!f&&!ft.value.trim()&&!fn.value.trim()){toast('Add a file or info note');return;}if(f&&((f.type||'').startsWith('video/')||/\\.(mp4|m4v|mov|webm|mkv|3gp|avi|flv|wmv|mpeg|mpg|mpe|m2v|ts|m2ts|vob|ogv|asf|3g2|f4v|divx)$/i.test(f.name))){toast('Video sharing is disabled. Share pictures, music or documents instead.');return;}vst.textContent='Publishing...';try{let stored='',orig='',mime='',sz=0;if(f){stored=meshId()+'_'+f.name.replace(/[^a-zA-Z0-9._-]/g,'_');orig=f.name;mime=f.type||'application/octet-stream';sz=f.size;const up=await fetch('/_upload?folder=vault&name='+encodeURIComponent(stored),{method:'POST',body:f});const upData=await up.json();if(!up.ok||!upData.ok)throw new Error(upData.error||'File upload failed');}await saveCollectionRecord('files',{id:'f_'+meshId(),fileName:stored,displayName:orig,mimeType:mime,sizeBytes:sz,title:ft.value.trim()||orig||'Shared Info',note:fn.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()});ft.value='';fn.value='';ff.value='';vst.textContent='';lastV='';toast('Shared; syncing to nearby devices');ldV();}catch(e){vst.textContent='';toast('Share error: '+e.message);}}" +
+            "function fileUrl(x){return '/vault/'+encodeURIComponent(x.fileName);}" +
+            "function saveDl(id){const x=items.find(i=>i.id===id);if(!x||!x.fileName)return;if(!fileReadyMap[x.fileName]){toast('File still syncing from nearby devices...');return;}if(window.BlueBridge){toast(BlueBridge.saveToDownloads('vault',x.fileName,x.displayName||x.fileName,x.mimeType));return;}const a=document.createElement('a');a.href=fileUrl(x);a.download=x.displayName||x.fileName;document.body.appendChild(a);a.click();a.remove();}" +
+            "function isImage(x){const n=(x.displayName||x.fileName||'').toLowerCase();return (x.mimeType||'').toLowerCase().startsWith('image/')||/\\.(png|jpe?g|gif|webp|bmp|avif|heic|heif)$/i.test(n);}" +
+            "function isAudio(x){const n=(x.displayName||x.fileName||'').toLowerCase();return (x.mimeType||'').toLowerCase().startsWith('audio/')||/\\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|aiff|weba)$/i.test(n);}" +
+            "async function delF(id){const x=items.find(i=>i.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();try{await saveCollectionRecord('files',x);if(x.fileName)await fetch('/_delete_file',{method:'POST',body:'vault|'+x.fileName});lastV='';toast('Deleted and syncing');ldV();}catch(e){x.deleted=false;toast('Delete failed: '+e.message);}}" +
+            "function renderVault(){cu=localStorage.getItem('bg_u')||'guest';const q=(fSearch.value||'').toLowerCase().trim();const list=items.slice().reverse().filter(x=>!x.deleted&&(!q||((x.title||'')+(x.note||'')+(x.owner||'')+(x.displayName||'')).toLowerCase().includes(q)));fl.innerHTML=list.map(x=>{const has=!!x.fileName,ok=has&&fileReadyMap[x.fileName],url=has?fileUrl(x):'',image=has&&ok&&isImage(x),audio=has&&ok&&isAudio(x);const preview=image?`<a href='${url}' target='_blank' rel='noopener'><img class='vault-preview-img' src='${url}' alt='${esc(x.displayName||x.title)}'></a>`:(audio?`<audio class='vault-audio' controls preload='metadata' src='${url}'>Audio playback is not supported on this device.</audio>`:'');return `<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;gap:8px'><b style='font-size:15px'>${esc(x.title)}</b><span style='font-family:monospace;font-size:10px;color:#a5d6ff;border:1px solid rgba(255,255,255,.15);border-radius:999px;padding:3px 9px'>${has?extTag(x.displayName||x.fileName):'INFO'} • ${fmtSz(x.sizeBytes)}</span></div>${x.note?`<div style='color:#c9d1d9;font-size:13px;margin-top:8px;white-space:pre-wrap;user-select:text'>${esc(x.note)}</div>`:''}${preview}<div style='color:#8b949e;font-size:11px;margin-top:8px'>@${esc(x.owner)}${has?(ok?` • <span style='color:#56d364'>READY</span>`:` • <span style='color:#f0883e'>SYNCING...</span>`):''}</div><div style='margin-top:10px;display:flex;gap:8px;flex-wrap:wrap'>${has?`<div class='pill' data-i='${x.id}' style='padding:6px 14px;font-size:11px' onclick='saveDl(this.dataset.i)'>Download</div>`:''}${has&&ok&&!image&&!audio?`<a class='pill' href='${url}' target='_blank' rel='noopener' style='padding:6px 14px;font-size:11px'>Open</a>`:''}${x.owner===cu?`<div class='pill r' data-i='${x.id}' style='padding:6px 14px;font-size:11px' onclick='delF(this.dataset.i)'>Delete</div>`:''}</div></div>`;}).join('')||`<div class='card' style='color:#8b949e'>Nothing shared yet. Share a picture, music file, document or note above!</div>`;}" +
             "async function ldV(){try{const raw=await(await fetch('/_bluedb/files')).text();items=JSON.parse(raw);let changed=(raw!==lastV);lastV=raw;for(const x of items){if(x.deleted||!x.fileName||fileReadyMap[x.fileName])continue;const r=await(await fetch('/api/ready?folder=vault&name='+encodeURIComponent(x.fileName))).json();if(r.ready){fileReadyMap[x.fileName]=true;changed=true;}}if(changed)renderVault();}catch(e){}}" +
             "setInterval(ldV,1200);ldV();</script></body></html>";
 
@@ -5153,9 +4935,9 @@ public class MeshService extends Service {
             "<script>t_tools.className='pill active-b';" + statusJs +
             "let cu=localStorage.getItem('bg_u')||'guest',bls=[],tls=[],lastT='';" +
             "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/'/g,'&#39;');}" +
-            "async function postB(){cu=localStorage.getItem('bg_u')||'guest';const v=bt.value.trim();if(!v){toast('Write something first');return;}await fetch('/_bluedb/bulletins',{method:'POST',body:JSON.stringify({id:'b_'+meshId(),text:v,owner:cu,deleted:false,updatedAt:Date.now()})});bt.value='';lastT='';toast('Bulletin posted');ldT();}" +
-            "async function postT(){cu=localStorage.getItem('bg_u')||'guest';const n=tt.value.trim();if(!n){toast('Enter a name');return;}await fetch('/_bluedb/tools',{method:'POST',body:JSON.stringify({id:'t_'+meshId(),title:n,info:tu.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()})});tt.value='';tu.value='';lastT='';toast('Tool added');ldT();}" +
-            "async function delItem(col,id){const arr=col==='bulletins'?bls:tls;const x=arr.find(i=>i.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();await fetch('/_bluedb/'+col,{method:'POST',body:JSON.stringify(x)});lastT='';ldT();}" +
+            "async function postB(){cu=localStorage.getItem('bg_u')||'guest';const v=bt.value.trim();if(!v){toast('Write something first');return;}await saveCollectionRecord('bulletins',{id:'b_'+meshId(),text:v,owner:cu,deleted:false,updatedAt:Date.now()});bt.value='';lastT='';toast('Bulletin posted');ldT();}" +
+            "async function postT(){cu=localStorage.getItem('bg_u')||'guest';const n=tt.value.trim();if(!n){toast('Enter a name');return;}await saveCollectionRecord('tools',{id:'t_'+meshId(),title:n,info:tu.value.trim(),owner:cu,deleted:false,updatedAt:Date.now()});tt.value='';tu.value='';lastT='';toast('Tool added');ldT();}" +
+            "async function delItem(col,id){const arr=col==='bulletins'?bls:tls;const x=arr.find(i=>i.id===id);if(!x||x.owner!==cu)return;x.deleted=true;x.updatedAt=Date.now();await saveCollectionRecord(col,x);lastT='';ldT();}" +
             "function renderT(){cu=localStorage.getItem('bg_u')||'guest';bl.innerHTML=bls.slice().reverse().filter(x=>!x.deleted).map(x=>`<div class='card'><div style='white-space:pre-wrap;user-select:text'>${esc(x.text)}</div><div style='color:#8b949e;font-size:11px;margin-top:8px'>@${esc(x.owner)}</div>${x.owner===cu?`<div class='pill r' data-c='bulletins' data-i='${x.id}' style='margin-top:8px;padding:6px 14px;font-size:11px' onclick='delItem(this.dataset.c,this.dataset.i)'>Delete</div>`:''}</div>`).join('');tl.innerHTML=tls.slice().reverse().filter(x=>!x.deleted).map(x=>`<div class='card'><b>${esc(x.title)}</b><div style='color:#c9d1d9;font-size:13px;margin-top:6px;white-space:pre-wrap;user-select:text'>${esc(x.info)}</div><div style='color:#8b949e;font-size:11px;margin-top:8px'>@${esc(x.owner)}</div>${x.owner===cu?`<div class='pill r' data-c='tools' data-i='${x.id}' style='margin-top:8px;padding:6px 14px;font-size:11px' onclick='delItem(this.dataset.c,this.dataset.i)'>Delete</div>`:''}</div>`).join('');}" +
             "async function ldT(){try{const a=await(await fetch('/_bluedb/bulletins')).text();const b=await(await fetch('/_bluedb/tools')).text();if(a+b!==lastT){lastT=a+b;bls=JSON.parse(a);tls=JSON.parse(b);renderT();}}catch(e){}}" +
             "setInterval(ldT,1500);ldT();</script></body></html>";
@@ -5176,11 +4958,11 @@ public class MeshService extends Service {
             "function copyRep(){if(window.BlueBridge){BlueBridge.copyText(rep);toast('Report copied');}else if(navigator.clipboard){navigator.clipboard.writeText(rep);toast('Report copied');}}" +
             "async function restartRadio(){await fetch('/api/radio/restart',{method:'POST'});toast('Restarting BLE radio...');}" +
             "async function clearLogs(){await fetch('/api/logs/clear',{method:'POST'});toast('Logs cleared');ldD();}" +
-            "async function ldD(){try{const d=await(await fetch('/api/debug')).json();const sum=['Node #'+d.nodeId,d.deviceModel+' (SDK '+d.sdkInt+')','Bluetooth: '+(d.btOn?'ON':'OFF')+' | Perms: '+(d.permsOk?'OK':'MISSING')+' | Location: '+(d.locOk?'OK':'OFF'),'Mesh: '+(d.meshRunning?'running':'stopped')+' | Adv: '+d.advState+' | Scan: '+d.scanState,'PSM: '+d.psm+' | State hash: '+d.stateHash,'Packets: '+d.packetsSeen+' | Beacons: '+d.beaconsSeen,'Sync OK: '+d.syncOkCount+' | Sync fail: '+d.syncFailCount,'Video: '+Number(d.videoPendingAssets||0)+' pending asset(s) | '+Number(d.videoSessionsActive||0)+' active session(s)','DB: '+JSON.stringify(d.dbCounts),'Last error: '+(d.lastError||'none')].join('\\n');dsum.textContent=sum;dpeers.textContent=d.peers.length?d.peers.map(p=>'#'+p.nodeId+' rssi '+p.rssi+' psm '+p.psm+' hash '+p.hash+' seen '+p.ageSec+'s ago - '+p.lastResult).join('\\n'):'No peers yet';dmiss.textContent=d.missingAssets.length?d.missingAssets.join('\\n'):'None';dlogs.textContent=d.logs.join('\\n');rep=sum+'\\n\\nPEERS\\n'+dpeers.textContent+'\\n\\nMISSING\\n'+dmiss.textContent+'\\n\\nLOGS\\n'+dlogs.textContent;}catch(e){dsum.textContent='Debug fetch failed: '+e.message;}}" +
+            "async function ldD(){try{const d=await(await fetch('/api/debug')).json();const sum=['Node #'+d.nodeId,d.deviceModel+' (SDK '+d.sdkInt+')','Bluetooth: '+(d.btOn?'ON':'OFF')+' | Perms: '+(d.permsOk?'OK':'MISSING')+' | Location: '+(d.locOk?'OK':'OFF'),'Mesh: '+(d.meshRunning?'running':'stopped')+' | Adv: '+d.advState+' | Scan: '+d.scanState,'PSM: '+d.psm+' | State hash: '+d.stateHash,'Packets: '+d.packetsSeen+' | Beacons: '+d.beaconsSeen,'Sync OK: '+d.syncOkCount+' | Sync fail: '+d.syncFailCount,'Files: '+Number(d.activeFileTransfers||0)+' active transfer(s) | '+Number(d.fileBytesTransferred||0)+' bytes sent/received','DB: '+JSON.stringify(d.dbCounts),'Last error: '+(d.lastError||'none')].join('\\n');dsum.textContent=sum;dpeers.textContent=d.peers.length?d.peers.map(p=>'#'+p.nodeId+' rssi '+p.rssi+' psm '+p.psm+' hash '+p.hash+' seen '+p.ageSec+'s ago - '+p.lastResult).join('\\n'):'No peers yet';dmiss.textContent=d.missingAssets.length?d.missingAssets.join('\\n'):'None';dlogs.textContent=d.logs.join('\\n');rep=sum+'\\n\\nPEERS\\n'+dpeers.textContent+'\\n\\nMISSING\\n'+dmiss.textContent+'\\n\\nLOGS\\n'+dlogs.textContent;}catch(e){dsum.textContent='Debug fetch failed: '+e.message;}}" +
             "setInterval(ldD,1500);ldD();</script></body></html>";
 
         String[][] pages = {
-            {"index.html", tubeHtml},
+            {"index.html", homeHtml},
             {"social.html", socialHtml},
             {"vault.html", vaultHtml},
             {"tools.html", toolsHtml},
