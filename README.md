@@ -46,3 +46,13 @@ These tests validate deterministic sync/merge rules, simulated multi-peer conver
 - Android 8.0 / API 26 or newer.
 - Bluetooth Low Energy hardware with BLE scanning and advertising support.
 - Android 12+ Nearby devices permissions. Older Android versions may require location permission and location services for BLE scanning.
+
+## Build note: keep the mesh policy source with the service
+
+`MeshService.java` depends on `MeshPolicy.java`. Keep the root `MeshPolicy.java`
+file and the `.github/workflows/build.yml` workflow when updating the repository.
+The workflow also includes `.github/build-support/MeshPolicy.java` as a recovery
+copy for incomplete/manual uploads, verifies the required methods, and explicitly
+copies the class to `src/com/bluenet/mesh/` before compiling. Replace the complete
+repository contents when installing an updated ZIP; do not update only the two
+main Java files.
