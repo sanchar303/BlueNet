@@ -1206,7 +1206,7 @@ public class MeshService extends Service {
         int syncProtocol = 1;
         liveL2capSockets.add(sock);
         try (BluetoothSocket socket = sock;
-             IdleSocketGuard guard = new IdleSocketGuard(socket, 20000L, "L2CAP_SRV")) {
+             IdleSocketGuard guard = new IdleSocketGuard(socket, 60000L, "L2CAP_SRV")) {
             DataInputStream dis = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             while (serviceRunning && meshRunning) {
@@ -1391,22 +1391,38 @@ public class MeshService extends Service {
                     if (name == null || !isMeshShareableAssetPath(folder + "/" + name)) {
                         dos.writeLong(-1L);
                         dos.flush();
+                        transferFailed = true;
                         continue;
                     }
                     String relativePath = folder + "/" + name;
                     ReentrantLock lock = assetLock(relativePath);
-                    lock.lock();
+                    boolean locked = false;
                     String assetKey = null;
                     try {
+                        // Do not begin a socket transfer until its local file lock is owned.
+                        // This prevents the sender from waiting while another worker owns
+                        // the same striped lock and the peer is not yet reading bytes.
+                        locked = lock.tryLock(2500L, TimeUnit.MILLISECONDS);
+                        if (!locked) {
+                            dos.writeLong(-2L); // Per-asset BUSY; no payload follows.
+                            dos.flush();
+                            transferFailed = true;
+                            logEvent("L2CAP_SRV", "Asset busy; deferred " + relativePath + " for Peer #" + remoteNodeId);
+                            continue;
+                        }
                         File file = new File(new File(siteRoot, folder), name);
                         if (!file.isFile() || file.length() <= 0L || file.length() > MAX_HTTP_UPLOAD_BYTES) {
                             dos.writeLong(-1L);
                             dos.flush();
+                            transferFailed = true;
+                            logEvent("L2CAP_SRV", "Requested asset unavailable: " + relativePath);
                             continue;
                         }
                         long total = file.length();
+                        long expectedCrc = getFileCrc32(file, relativePath);
                         dos.writeLong(total);
                         dos.flush();
+                        guard.touch();
                         assetKey = beginAssetTransfer(folder, name, total);
                         try (InputStream input = new BufferedInputStream(new FileInputStream(file))) {
                             byte[] buffer = new byte[65536];
@@ -1420,10 +1436,26 @@ public class MeshService extends Service {
                             }
                         }
                         dos.flush();
-                        logEvent("L2CAP_SRV", "Sent " + relativePath + " (" + total + "B)");
+                        guard.touch();
+                        if (MeshPolicy.supportsAssetCommitAck(MeshPolicy.SYNC_PROTOCOL_VERSION, syncProtocol)) {
+                            // v7 adds an explicit receiver-side commit acknowledgement.
+                            // Older peers do not send this byte, so the protocol is negotiated.
+                            boolean accepted = dis.readBoolean();
+                            guard.touch();
+                            if (accepted) {
+                                logEvent("L2CAP_SRV", "Delivered " + relativePath + " (" + total
+                                        + "B, CRC=" + Long.toHexString(expectedCrc) + ") to Peer #" + remoteNodeId);
+                            } else {
+                                transferFailed = true;
+                                logEvent("L2CAP_SRV", "Peer #" + remoteNodeId + " rejected asset " + relativePath
+                                        + "; will retry after its next manifest");
+                            }
+                        } else {
+                            logEvent("L2CAP_SRV", "Sent " + relativePath + " (" + total + "B) to legacy peer");
+                        }
                     } finally {
                         finishAssetTransfer(assetKey);
-                        lock.unlock();
+                        if (locked) lock.unlock();
                     }
                 } else if (command == 3) { // Client pushes a file this server requested.
                     if (!sawSyncCommand) { transferFailed = true; break; }
@@ -1438,26 +1470,61 @@ public class MeshService extends Service {
                     }
                     String relativePath = folder + "/" + name;
                     AssetInfo expected = remoteManifest.get(relativePath);
-                    if (expected != null && expected.length != totalLength) {
-                        transferFailed = true;
-                        break;
-                    }
                     File dir = new File(siteRoot, folder);
-                    if (!dir.exists() && !dir.mkdirs()) { transferFailed = true; break; }
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        skipFully(dis, totalLength, guard);
+                        dos.writeBoolean(false);
+                        dos.flush();
+                        transferFailed = true;
+                        continue;
+                    }
                     File dest = new File(dir, name);
                     File tmp = new File(dir, name + ".part." + nodeId + "." + transferSequence.incrementAndGet());
                     ReentrantLock lock = assetLock(relativePath);
-                    lock.lock();
-                    String assetKey = beginAssetTransfer(folder, name, totalLength);
+                    boolean locked = false;
+                    String assetKey = null;
                     boolean saved = false;
                     try {
-                        try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                        // A lock collision must not stall the peer while it is streaming.
+                        // Drain this exact frame and return a negative receipt instead.
+                        locked = lock.tryLock(2500L, TimeUnit.MILLISECONDS);
+                        if (!locked) {
+                            skipFully(dis, totalLength, guard);
+                            dos.writeBoolean(false);
+                            dos.flush();
+                            transferFailed = true;
+                            logEvent("L2CAP_SRV", "Asset write busy; rejected " + relativePath
+                                    + " from Peer #" + remoteNodeId);
+                            continue;
+                        }
+                        // Another peer may have delivered these bytes after the
+                        // initial manifest. Check under the path lock and avoid a
+                        // second disk write while still consuming the exact frame.
+                        if (expected != null && assetMatches(expected)) {
+                            skipFully(dis, totalLength, guard);
+                            dos.writeBoolean(true);
+                            dos.flush();
+                            logEvent("L2CAP_SRV", "Deduplicated already-present asset " + relativePath
+                                    + " from Peer #" + remoteNodeId);
+                            continue;
+                        }
+                        if (expected != null && expected.length != totalLength) {
+                            skipFully(dis, totalLength, guard);
+                            dos.writeBoolean(false);
+                            dos.flush();
+                            transferFailed = true;
+                            logEvent("L2CAP_SRV", "Asset length mismatch for " + relativePath);
+                            continue;
+                        }
+                        assetKey = beginAssetTransfer(folder, name, totalLength);
+                        try (FileOutputStream raw = new FileOutputStream(tmp);
+                             OutputStream output = new BufferedOutputStream(raw)) {
                             byte[] buffer = new byte[65536];
                             long remaining = totalLength;
                             long received = 0L;
                             while (remaining > 0L) {
                                 int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                                if (n < 0) break;
+                                if (n < 0) throw new EOFException("Asset payload ended before declared length");
                                 output.write(buffer, 0, n);
                                 remaining -= n;
                                 received += n;
@@ -1465,6 +1532,7 @@ public class MeshService extends Service {
                                 updateAssetTransfer(assetKey, received);
                             }
                             output.flush();
+                            raw.getFD().sync();
                         }
                         if (tmp.isFile() && tmp.length() == totalLength
                                 && (expected == null || computeFileCrc32(tmp) == expected.crc32)
@@ -1472,15 +1540,16 @@ public class MeshService extends Service {
                             saved = true;
                             fileDigestCache.remove(relativePath);
                             markStateDirty();
-                            logEvent("L2CAP_SRV", "Received " + relativePath + " (" + totalLength + "B)");
+                            logEvent("L2CAP_SRV", "Received and verified " + relativePath + " (" + totalLength + "B)");
                         }
                     } finally {
                         finishAssetTransfer(assetKey);
                         if (!saved) tmp.delete();
-                        lock.unlock();
+                        if (locked) lock.unlock();
                     }
                     dos.writeBoolean(saved);
                     dos.flush();
+                    guard.touch();
                     if (!saved) transferFailed = true;
                 } else if (command == 9) { // Explicit end marker.
                     completed = sawSyncCommand && !transferFailed;
@@ -2081,9 +2150,9 @@ public class MeshService extends Service {
             peer.outboundVideoSession = false;
             peer.outboundSocket = socket;
             try (BluetoothSocket managedSocket = socket;
-                 IdleSocketGuard guard = new IdleSocketGuard(managedSocket, 12000L, "L2CAP")) {
+                 IdleSocketGuard guard = new IdleSocketGuard(managedSocket, 20000L, "L2CAP")) {
                 managedSocket.connect();
-                guard.setTimeout(30000L);
+                guard.setTimeout(60000L);
                 DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(managedSocket.getOutputStream()));
                 DataInputStream dis = new DataInputStream(new BufferedInputStream(managedSocket.getInputStream()));
                 byte[] myBundle = buildMeshHello().getBytes(StandardCharsets.UTF_8);
@@ -2181,42 +2250,84 @@ public class MeshService extends Service {
                     }
                 }
                 boolean allTransfersOk = true;
+                boolean supportsAssetCommitAck = MeshPolicy.supportsAssetCommitAck(
+                        MeshPolicy.SYNC_PROTOCOL_VERSION, remoteRoot.optInt("_protocol", 1));
                 for (String relativePath : localNeeded) {
                     String[] parts = relativePath.split("/", 2);
-                    if (parts.length != 2) { allTransfersOk = false; continue; }
-                    dos.writeByte(2);
-                    dos.writeUTF(parts[0]);
-                    dos.writeUTF(parts[1]);
-                    dos.flush();
-                    guard.touch();
-                    long totalLength = dis.readLong();
-                    guard.touch();
-                    if (totalLength <= 0L || totalLength > MAX_HTTP_UPLOAD_BYTES) {
+                    if (parts.length != 2 || !isMeshShareableAssetPath(relativePath)) {
                         allTransfersOk = false;
                         continue;
                     }
                     AssetInfo expected = remoteManifest.get(relativePath);
-                    if (expected != null && expected.length != totalLength) {
+                    File dir = new File(siteRoot, parts[0]);
+                    if (!dir.exists() && !dir.mkdirs()) {
                         allTransfersOk = false;
-                        skipFully(dis, totalLength, guard);
+                        logEvent("L2CAP_CLI", "Cannot create folder for " + relativePath);
                         continue;
                     }
-                    File dir = new File(siteRoot, parts[0]);
-                    if (!dir.exists() && !dir.mkdirs()) { allTransfersOk = false; skipFully(dis, totalLength, guard); continue; }
-                    File dest = new File(dir, parts[1]);
-                    File tmp = new File(dir, parts[1] + ".part." + nodeId + "." + transferSequence.incrementAndGet());
                     ReentrantLock lock = assetLock(relativePath);
-                    lock.lock();
-                    String assetKey = beginAssetTransfer(parts[0], parts[1], totalLength);
+                    boolean locked = false;
+                    String assetKey = null;
+                    File tmp = null;
                     boolean saved = false;
                     try {
-                        try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                        // Lock before asking the sender to write. This avoids a silent
+                        // post-request lock wait that used to trigger the server's idle timeout.
+                        locked = lock.tryLock(2500L, TimeUnit.MILLISECONDS);
+                        if (!locked) {
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Asset busy locally; deferred " + relativePath);
+                            continue;
+                        }
+                        // Another inbound peer may have completed this same asset
+                        // after the manifest was built. Recheck under the path lock
+                        // so a duplicate download is never started unnecessarily.
+                        if (expected != null && assetMatches(expected)) {
+                            logEvent("L2CAP_CLI", "Skipped already-verified asset " + relativePath);
+                            continue;
+                        }
+                        dos.writeByte(2);
+                        dos.writeUTF(parts[0]);
+                        dos.writeUTF(parts[1]);
+                        dos.flush();
+                        guard.touch();
+                        long totalLength = dis.readLong();
+                        guard.touch();
+                        if (totalLength == -2L) {
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Peer deferred busy asset " + relativePath);
+                            continue;
+                        }
+                        if (totalLength <= 0L) {
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Peer no longer has asset " + relativePath);
+                            continue;
+                        }
+                        if (totalLength > MAX_HTTP_UPLOAD_BYTES) {
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Peer advertised unsupported asset size for " + relativePath);
+                            return L2capResult.RETRY;
+                        }
+                        tmp = new File(dir, parts[1] + ".part." + nodeId + "." + transferSequence.incrementAndGet());
+                        if (expected != null && expected.length != totalLength) {
+                            skipFully(dis, totalLength, guard);
+                            if (supportsAssetCommitAck) {
+                                dos.writeBoolean(false);
+                                dos.flush();
+                            }
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Asset length mismatch for " + relativePath);
+                            continue;
+                        }
+                        assetKey = beginAssetTransfer(parts[0], parts[1], totalLength);
+                        try (FileOutputStream raw = new FileOutputStream(tmp);
+                             OutputStream output = new BufferedOutputStream(raw)) {
                             byte[] buffer = new byte[65536];
                             long remaining = totalLength;
                             long received = 0L;
                             while (remaining > 0L) {
                                 int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                                if (n < 0) break;
+                                if (n < 0) throw new EOFException("Asset payload ended before declared length");
                                 output.write(buffer, 0, n);
                                 remaining -= n;
                                 received += n;
@@ -2224,58 +2335,82 @@ public class MeshService extends Service {
                                 updateAssetTransfer(assetKey, received);
                             }
                             output.flush();
+                            raw.getFD().sync();
                         }
                         if (tmp.isFile() && tmp.length() == totalLength
                                 && (expected == null || computeFileCrc32(tmp) == expected.crc32)
-                                && replaceFileAtomically(tmp, dest)) {
+                                && replaceFileAtomically(tmp, new File(dir, parts[1]))) {
                             saved = true;
                             fileDigestCache.remove(relativePath);
                             markStateDirty();
-                            logEvent("L2CAP_CLI", "Received " + relativePath + " (" + totalLength + "B)");
+                            logEvent("L2CAP_CLI", "Received and verified " + relativePath + " (" + totalLength + "B)");
+                        }
+                        if (supportsAssetCommitAck) {
+                            dos.writeBoolean(saved);
+                            dos.flush();
+                            guard.touch();
+                        }
+                        if (!saved) {
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Asset verification/save failed for " + relativePath);
                         }
                     } finally {
                         finishAssetTransfer(assetKey);
-                        if (!saved) tmp.delete();
-                        lock.unlock();
+                        if (tmp != null && tmp.exists()) tmp.delete();
+                        if (locked) lock.unlock();
                     }
-                    if (!saved) allTransfersOk = false;
                 }
 
                 for (String relativePath : serverNeededFiles) {
                     String[] parts = relativePath.split("/", 2);
-                    if (parts.length != 2) { allTransfersOk = false; continue; }
-                    File source = new File(new File(siteRoot, parts[0]), parts[1]);
-                    if (!source.isFile() || source.length() <= 0L || source.length() > MAX_HTTP_UPLOAD_BYTES) {
-                        allTransfersOk = false;
-                        continue;
-                    }
-                    AssetInfo advertised = localManifest.get(relativePath);
-                    if (advertised != null && (advertised.length != source.length()
-                            || advertised.crc32 != getFileCrc32(source, relativePath))) {
-                        allTransfersOk = false;
-                        continue;
-                    }
-                    dos.writeByte(3);
-                    dos.writeUTF(parts[0]);
-                    dos.writeUTF(parts[1]);
-                    dos.writeLong(source.length());
-                    String assetKey = beginAssetTransfer(parts[0], parts[1], source.length());
-                    try (InputStream input = new BufferedInputStream(new FileInputStream(source))) {
-                        byte[] buffer = new byte[65536];
-                        long sent = 0L;
-                        int n;
-                        while ((n = input.read(buffer)) != -1) {
-                            dos.write(buffer, 0, n);
-                            sent += n;
-                            guard.touch();
-                            updateAssetTransfer(assetKey, sent);
+                    if (parts.length != 2 || !isMeshShareableAssetPath(relativePath)) { allTransfersOk = false; continue; }
+                    ReentrantLock lock = assetLock(relativePath);
+                    boolean locked = false;
+                    String assetKey = null;
+                    try {
+                        locked = lock.tryLock(2500L, TimeUnit.MILLISECONDS);
+                        if (!locked) {
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Local asset busy; deferred upload " + relativePath);
+                            continue;
+                        }
+                        File source = new File(new File(siteRoot, parts[0]), parts[1]);
+                        if (!source.isFile() || source.length() <= 0L || source.length() > MAX_HTTP_UPLOAD_BYTES) {
+                            allTransfersOk = false;
+                            continue;
+                        }
+                        AssetInfo advertised = localManifest.get(relativePath);
+                        if (advertised != null && (advertised.length != source.length()
+                                || advertised.crc32 != getFileCrc32(source, relativePath))) {
+                            allTransfersOk = false;
+                            continue;
+                        }
+                        dos.writeByte(3);
+                        dos.writeUTF(parts[0]);
+                        dos.writeUTF(parts[1]);
+                        dos.writeLong(source.length());
+                        assetKey = beginAssetTransfer(parts[0], parts[1], source.length());
+                        try (InputStream input = new BufferedInputStream(new FileInputStream(source))) {
+                            byte[] buffer = new byte[65536];
+                            long sent = 0L;
+                            int n;
+                            while ((n = input.read(buffer)) != -1) {
+                                dos.write(buffer, 0, n);
+                                sent += n;
+                                guard.touch();
+                                updateAssetTransfer(assetKey, sent);
+                            }
+                        }
+                        dos.flush();
+                        guard.touch();
+                        if (!dis.readBoolean()) {
+                            allTransfersOk = false;
+                            logEvent("L2CAP_CLI", "Peer rejected uploaded asset " + relativePath);
                         }
                     } finally {
                         finishAssetTransfer(assetKey);
+                        if (locked) lock.unlock();
                     }
-                    dos.flush();
-                    guard.touch();
-                    if (!dis.readBoolean()) allTransfersOk = false;
                 }
                 dos.writeByte(9);
                 dos.flush();
@@ -3786,7 +3921,7 @@ public class MeshService extends Service {
         for (String collection : new String[]{"users", "posts", "videos", "files", "tools", "bulletins"}) {
             root.put(collection, new JSONArray());
         }
-        root.put("_protocol", 6);
+        root.put("_protocol", MeshPolicy.SYNC_PROTOCOL_VERSION);
         root.put("_originNodeId", nodeId);
         root.put("_stateHash", Integer.toHexString(computeStateFingerprint()));
         return root;

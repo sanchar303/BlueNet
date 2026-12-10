@@ -48,6 +48,10 @@ public final class MeshPolicyTest {
         check(MeshPolicy.retryDelayMs(1) == 2000L, "first retry delay");
         check(MeshPolicy.retryDelayMs(2) == 4000L, "second retry delay");
         check(MeshPolicy.retryDelayMs(10) <= 60000L, "retry delay cap");
+        check(!MeshPolicy.supportsAssetCommitAck(7, 6), "v7 must not wait for ACK from v6 peer");
+        check(!MeshPolicy.supportsAssetCommitAck(6, 7), "v6 peer must not be expected to send v7 ACK");
+        check(MeshPolicy.supportsAssetCommitAck(7, 7), "v7 peers negotiate asset commit ACK");
+        check(MeshPolicy.supportsAssetCommitAck(8, 7), "future peer remains compatible with v7 ACK");
         System.out.println("MeshPolicyTest: PASS (10,000 IDs and scheduler cases)");
     }
 

@@ -212,6 +212,9 @@ def run_protocol_source_guard_tests() -> None:
     # Mesh/database correctness and action propagation.
     assert 'peer.nodeId.equals(MeshPolicy.normalizeNodeId(deltaRoot.optString("_originNodeId", "")))' in source
     assert "dos.writeBoolean(completed);" in source
+    assert "supportsAssetCommitAck(MeshPolicy.SYNC_PROTOCOL_VERSION, syncProtocol)" in source
+    assert "dos.writeBoolean(saved);" in source
+    assert "lock.tryLock(2500L, TimeUnit.MILLISECONDS)" in source
     assert "boolean serverConverged = dis.readBoolean();" in source
     assert "final int submitBudget = availableWorkers + outboundSyncExecutor.getQueue().remainingCapacity();" in source
     assert "Peer table full; returning BUSY" in source
@@ -220,7 +223,7 @@ def run_protocol_source_guard_tests() -> None:
     assert "sessionPeer.lastInboundAttemptMs = inboundAt" in source
     assert "L2capResult.BUSY" in source
     assert "Yielding to outbound session" in source or "Yielding outbound session" in source
-    assert 'root.put("_protocol", 6);' in source
+    assert 'root.put("_protocol", MeshPolicy.SYNC_PROTOCOL_VERSION);' in source
     assert 'private JSONObject applyPostLike(' in source
     assert 'rel.equals("api/post/like")' in source
     assert 'const likeBusy=new Set();async function likeP' in source

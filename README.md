@@ -1,6 +1,6 @@
 # BlueNet
 
-**Version 13.0 — BlueTube retired; BlueGram and original-file sharing retained**
+**Version 14.0 — acknowledged, lock-safe photo/music/document transfer**
 
 BlueNet is an offline, nearby-device sharing app for Android. Phones discover peers over Bluetooth Low Energy (BLE), then exchange database changes and referenced files over Bluetooth L2CAP CoC where available, with a GATT compatibility fallback.
 
@@ -15,6 +15,15 @@ BlueNet is an offline, nearby-device sharing app for Android. Phones discover pe
 - **File integrity is checked.** BlueGram photos and Files/Vault entries are exchanged through the asset manifest using path, byte size and CRC32. Receivers validate the transferred bytes and atomically replace the destination only after a complete transfer. The active share folders are `social/` and `vault/`; legacy `media/` is intentionally excluded.
 - **One checked database-write helper is used by the app pages.** The local API validates JSON, checks the durable write result, and only then updates the beacon and schedules nearby sync.
 - **Orange status dialogue is for shared files.** The compact orange message says “Syncing shared files” and reports aggregate transfer progress without exposing per-file transfer chatter.
+
+## What changed in 14.0
+
+- **Per-file delivery acknowledgement.** Protocol v7 peers now exchange an explicit receiver commit acknowledgement after the received file is flushed, checksum-verified and atomically installed. A sender no longer treats writing bytes to a Bluetooth socket as proof that the receiver saved the file.
+- **Lock before request.** A receiver now obtains its per-asset lock before asking a peer to start sending. This avoids the old deadlock/idle-timeout window where the sender began transmitting while the receiver waited for a local file lock.
+- **Bounded lock waits.** Asset locks use short timed acquisition. Busy files are deferred and retried instead of holding the socket indefinitely. Incoming asset frames are drained and negatively acknowledged when a write lock is unavailable.
+- **Longer idle window with progress refresh.** L2CAP session idle timeout is 60 seconds, and file I/O refreshes the watchdog. This tolerates slower storage and radio pauses while lock acquisition remains bounded.
+- **Crash-safe receive.** Incoming assets are written to unique temporary files, flushed to storage, CRC32-checked against the manifest, and atomically moved into place before a positive acknowledgement is sent.
+- **Backward compatibility.** The commit acknowledgement is negotiated only when both peers advertise protocol v7 or later. v6 and earlier peers continue using their existing wire behaviour.
 
 ## Mesh synchronization design
 
@@ -39,12 +48,13 @@ Run from the repository root:
 
 ```bash
 python3 tests/mesh_stress_test.py
+python3 tests/asset_transfer_test.py
 mkdir -p /tmp/bluenet-test-out
 javac --release 8 -d /tmp/bluenet-test-out MeshPolicy.java tests/MeshPolicyTest.java
 java -cp /tmp/bluenet-test-out com.bluenet.mesh.MeshPolicyTest
 ```
 
-The tests cover simulated multi-peer convergence, duplicate suppression, tombstones, deterministic conflicts, bounded scheduling, photo/music/document asset manifests, exact-byte preservation, multi-batch acknowledgement, video-transfer exclusion, legacy database preservation, and BlueGram like-state replay. They do **not** emulate Android Bluetooth controllers, radio interference, vendor firmware, background process killing or real-world throughput. Test on several physical Android devices before public rollout.
+The tests cover simulated multi-peer convergence, duplicate suppression, tombstones, deterministic conflicts, bounded scheduling, photo/music/document asset manifests, exact-byte preservation, per-file commit acknowledgement framing, v6/v7 compatibility negotiation, lock-before-request ordering, video-transfer exclusion, legacy database preservation, and BlueGram like-state replay. They do **not** emulate Android Bluetooth controllers, radio interference, vendor firmware, background process killing or real-world throughput. Test on several physical Android devices before public rollout.
 
 ## Important deployment limits
 
