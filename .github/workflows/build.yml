@@ -21,6 +21,31 @@ jobs:
           java-version: '17'
           distribution: temurin
 
+      - name: Recover and verify mesh policy source
+        shell: bash
+        run: |
+          set -euo pipefail
+          # MeshService.java calls MeshPolicy. Keep a canonical fallback in the
+          # workflow directory so a partial/manual source upload cannot silently
+          # omit the required class from the Android compilation.
+          if [[ ! -s MeshPolicy.java ]]; then
+            if [[ -s .github/build-support/MeshPolicy.java ]]; then
+              cp .github/build-support/MeshPolicy.java MeshPolicy.java
+              echo "Recovered MeshPolicy.java from .github/build-support/."
+            else
+              echo "ERROR: MeshPolicy.java is missing from the repository." >&2
+              exit 1
+            fi
+          fi
+          grep -Fq 'package com.bluenet.mesh;' MeshPolicy.java
+          grep -Fq 'final class MeshPolicy' MeshPolicy.java
+          for symbol in createNodeId normalizeNodeId isValidNodeId retryDelayMs shouldInitiate NODE_ID_HEX_LENGTH; do
+            grep -Fq "$symbol" MeshPolicy.java || {
+              echo "ERROR: MeshPolicy.java is missing required symbol: $symbol" >&2
+              exit 1
+            }
+          done
+
       - name: Run mesh policy and multi-peer stress tests
         shell: bash
         run: |
@@ -61,7 +86,13 @@ jobs:
           done
 
           mkdir -p src/com/bluenet/mesh obj res/drawable
-          cp MainActivity.java MeshPolicy.java MeshService.java src/com/bluenet/mesh/
+          cp MainActivity.java MeshService.java src/com/bluenet/mesh/
+          # Copy the required policy class explicitly, then assert it is present
+          # before javac. This avoids opaque "cannot find symbol MeshPolicy" errors.
+          install -m 0644 MeshPolicy.java src/com/bluenet/mesh/MeshPolicy.java
+          test -s src/com/bluenet/mesh/MeshPolicy.java
+          echo "Java sources to compile:"
+          find src/com/bluenet/mesh -maxdepth 1 -type f -name '*.java' -printf '  %f\n' | sort
 
           if [[ -f favicon.png ]]; then
             if command -v convert >/dev/null 2>&1; then
