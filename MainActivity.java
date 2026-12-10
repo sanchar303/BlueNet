@@ -15,8 +15,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.os.Handler;
-import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.Window;
@@ -27,19 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class MainActivity extends Activity {
-    private static final String LOCAL_URL = "http://127.0.0.1:8848/";
-    private static final int REQUEST_STORAGE_PERMISSION = 404;
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private int pageLoadAttempts = 0;
-    private boolean initialPageLoaded = false;
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
-    private final Runnable loadLocalPage = () -> {
-        if (webView != null && !isFinishing() && !initialPageLoaded) {
-            pageLoadAttempts++;
-            webView.loadUrl(LOCAL_URL);
-        }
-    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -59,49 +46,17 @@ public class MainActivity extends Activity {
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
-        ws.setAllowFileAccess(false);
-        ws.setAllowContentAccess(true);
-        ws.setJavaScriptCanOpenWindowsAutomatically(false);
-        ws.setSupportMultipleWindows(false);
+        ws.setAllowFileAccess(true);
         ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
         ws.setMediaPlaybackRequiresUserGesture(false);
-        if (Build.VERSION.SDK_INT >= 26) ws.setSafeBrowsingEnabled(true);
         webView.addJavascriptInterface(new BlueBridge(), "BlueBridge");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                Uri uri = request.getUrl();
-                if (isLocalAppUri(uri)) return false;
-                openExternalUri(uri);
-                return true;
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                Uri uri = Uri.parse(url);
-                if (isLocalAppUri(uri)) return false;
-                openExternalUri(uri);
-                return true;
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                super.onPageFinished(view, url);
-                if (url != null && url.startsWith(LOCAL_URL)) {
-                    initialPageLoaded = true;
-                    mainHandler.removeCallbacks(loadLocalPage);
-                }
-            }
-
-            @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request != null && request.isForMainFrame()) scheduleLocalPageRetry();
-            }
-
-            @Override
-            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
-                if (failingUrl != null && failingUrl.startsWith(LOCAL_URL)) scheduleLocalPageRetry();
+                if (request != null && request.isForMainFrame()) {
+                    view.postDelayed(() -> view.loadUrl("http://127.0.0.1:8848/"), 250);
+                }
             }
         });
         webView.setWebChromeClient(new WebChromeClient() {
@@ -123,45 +78,7 @@ public class MainActivity extends Activity {
         if (!hasBlePermissions()) {
             requestRuntimePermissions();
         }
-        webView.postDelayed(loadLocalPage, 200);
-    }
-
-    private boolean isLocalAppUri(Uri uri) {
-        return uri != null
-                && "http".equalsIgnoreCase(uri.getScheme())
-                && "127.0.0.1".equalsIgnoreCase(uri.getHost())
-                && uri.getPort() == 8848;
-    }
-
-    private void openExternalUri(Uri uri) {
-        if (uri == null) return;
-        String scheme = uri.getScheme();
-        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return;
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, uri));
-        } catch (Exception ignored) {}
-    }
-
-    private void scheduleLocalPageRetry() {
-        if (initialPageLoaded || isFinishing() || pageLoadAttempts >= 40) return;
-        mainHandler.removeCallbacks(loadLocalPage);
-        mainHandler.postDelayed(loadLocalPage, 500);
-    }
-
-    @Override
-    protected void onDestroy() {
-        mainHandler.removeCallbacks(loadLocalPage);
-        if (fileCallback != null) {
-            fileCallback.onReceiveValue(null);
-            fileCallback = null;
-        }
-        if (webView != null) {
-            webView.stopLoading();
-            webView.removeJavascriptInterface("BlueBridge");
-            webView.destroy();
-            webView = null;
-        }
-        super.onDestroy();
+        webView.postDelayed(() -> webView.loadUrl("http://127.0.0.1:8848/"), 150);
     }
 
     @Override
@@ -234,19 +151,8 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String saveToDownloads(String folder, String storedName, String displayName, String mimeType) {
             try {
-                String safeFolder = folder == null ? "" : folder.replaceAll("[^a-zA-Z0-9_-]", "");
-                if (!"vault".equals(safeFolder) && !"media".equals(safeFolder) && !"social".equals(safeFolder)) {
-                    return "Invalid download folder";
-                }
-                if (storedName == null || storedName.trim().isEmpty()) return "Invalid file name";
+                String safeFolder = folder.replaceAll("[^a-zA-Z0-9_-]", "");
                 String safeStored = new File(storedName).getName();
-                if (safeStored.isEmpty() || "..".equals(safeStored) || ".".equals(safeStored)) return "Invalid file name";
-                if (Build.VERSION.SDK_INT <= 28
-                        && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                    runOnUiThread(() -> MainActivity.this.requestPermissions(
-                            new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_STORAGE_PERMISSION));
-                    return "Storage permission required. Grant it, then tap Save again.";
-                }
                 File src = new File(new File(new File(getFilesDir(), "BlueNet_Sites"), safeFolder), safeStored);
                 if (!src.exists() || !src.isFile() || src.length() == 0) {
                     return "File still syncing from mesh";
@@ -263,7 +169,6 @@ public class MainActivity extends Activity {
                     Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                     if (uri == null) return "Could not create download";
                     try (InputStream in = new FileInputStream(src); OutputStream out = getContentResolver().openOutputStream(uri)) {
-                        if (out == null) throw new IOException("Could not open the Downloads destination");
                         copyStream(in, out);
                     }
                 } else {
@@ -322,9 +227,6 @@ public class MainActivity extends Activity {
             perms.add(Manifest.permission.POST_NOTIFICATIONS);
         }
         perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
-        if (Build.VERSION.SDK_INT <= 28) {
-            perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
-        }
         requestPermissions(perms.toArray(new String[0]), 101);
     }
 
