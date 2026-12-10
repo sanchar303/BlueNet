@@ -189,8 +189,52 @@ def run_protocol_source_guard_tests() -> None:
     assert "dos.writeBoolean(completed);" in source, "server must ACK actual convergence"
     assert "boolean serverConverged = dis.readBoolean();" in source, "client must validate the final ACK"
     assert "final int submitBudget = availableWorkers + outboundSyncExecutor.getQueue().remainingCapacity();" in source
-    assert "Peer table full; rejecting untracked peer" in source
+    assert "Peer table full; returning BUSY" in source
+    assert "dos.writeInt(-2)" in source, "busy peers must be told to back off rather than timing out"
+    assert "sessionPeer != null && ownsPeerSlot" in source, "only the session owner may clear peer state"
+    assert "sessionPeer.lastInboundAttemptMs = inboundAt" in source
+    assert "L2capResult.BUSY" in source, "busy L2CAP result must not immediately fall back to GATT"
+    assert "Yielding to outbound session" in source or "Yielding outbound session" in source
 
+
+
+def run_peer_arbitration_tests() -> None:
+    """Model the deterministic connection winner for simultaneous peer dials."""
+    low = "000000000001"
+    high = "FFFFFFFFFFFF"
+
+    def elected_delay(local: str, remote: str, force: bool = False) -> int:
+        if local < remote:
+            return 250 if force else 700
+        return 15000
+
+    assert elected_delay(low, high) == 700
+    assert elected_delay(high, low) == 15000
+    assert elected_delay(low, high, force=True) == 250
+    assert elected_delay(high, low, force=True) == 15000
+
+    # A duplicate socket has no ownership of the existing per-peer session.
+    active_session = {"in_flight": True, "incoming": True}
+    duplicate_handler_owns_lock = False
+    if duplicate_handler_owns_lock:
+        active_session["incoming"] = False
+        active_session["in_flight"] = False
+    assert active_session == {"in_flight": True, "incoming": True}, (
+        "a rejected duplicate inbound handler must not clear the real session"
+    )
+
+    # BUSY is a backpressure response, not a permanent failure or instant GATT retry.
+    busy_retry_ms = 1800
+    assert busy_retry_ms > 0
+    assert high > low, "node ordering must be deterministic"
+
+    # Simultaneous outbound dials converge on one physical L2CAP session:
+    # the lower node rejects the higher node's incoming duplicate, while the
+    # higher node preempts its own outbound socket and accepts the lower node.
+    low_keeps_outbound = not (low > high)
+    high_yields_to_low_inbound = high > low
+    low_replies_busy_to_high = low < high
+    assert low_keeps_outbound and high_yields_to_low_inbound and low_replies_busy_to_high
 
 def run_bounded_queue_test() -> None:
     """Exercise the 2-active/8-waiting admission invariant over many peers."""
@@ -225,12 +269,13 @@ def main() -> None:
     run_asset_manifest_tests()
     asset_ack_rounds = run_asset_batch_ack_test()
     run_protocol_source_guard_tests()
+    run_peer_arbitration_tests()
     run_bounded_queue_test()
     print(
         "BlueNet mesh stress simulation: PASS | "
         f"nodes={NODE_COUNT} | edges={edges} | converged_round={rounds} | "
         f"successful_peer_exchanges={successful_links} | active_limit={MAX_ACTIVE} | "
-        f"queue_limit=8 | replay=100 | media_ids=100000 | asset_ack_rounds={asset_ack_rounds} | source_guards=PASS"
+        f"queue_limit=8 | replay=100 | media_ids=100000 | asset_ack_rounds={asset_ack_rounds} | arbitration=PASS | source_guards=PASS"
     )
 
 

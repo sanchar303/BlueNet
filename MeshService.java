@@ -82,11 +82,15 @@ public class MeshService extends Service {
         volatile long lastAttemptMs;
         volatile long lastSuccessMs;
         volatile long retryAfterMs;
+        volatile long lastInboundAttemptMs;
         volatile int consecutiveFailures;
         volatile String lastResult = "Discovered";
         volatile boolean incomingSyncInProgress;
+        volatile BluetoothSocket outboundSocket;
         final AtomicBoolean inFlight = new AtomicBoolean(false);
     }
+
+    private enum L2capResult { SUCCESS, BUSY, LEGACY_PEER, RETRY }
 
     static class Assembly {
         int total = -1;
@@ -900,7 +904,7 @@ public class MeshService extends Service {
                     p.l2capPsm = remotePsm;
                     p.rssi = res.getRssi();
                     p.lastSeenMs = seenAt;
-                    if (isNew || previousHash != remoteHash) p.lastStateChangeMs = seenAt;
+                    if (isNew || previousHash != remoteHash || prevPsm != remotePsm) p.lastStateChangeMs = seenAt;
                     if (isNew) {
                         logEvent("MESH", "Discovered Peer #" + originId + " (RSSI " + p.rssi + "dBm, PSM=" + remotePsm + ", Hash=" + Integer.toHexString(remoteHash) + ")");
                     } else if (prevPsm != remotePsm) {
@@ -1104,11 +1108,6 @@ public class MeshService extends Service {
              IdleSocketGuard guard = new IdleSocketGuard(socket, 20000L, "L2CAP_SRV")) {
             DataInputStream dis = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-            globalSlot = meshConnectionGate.tryAcquire();
-            if (!globalSlot) {
-                logEvent("L2CAP_SRV", "Mesh connection limit reached; rejecting inbound session");
-                return;
-            }
             while (serviceRunning && meshRunning) {
                 int command;
                 try {
@@ -1128,7 +1127,9 @@ public class MeshService extends Service {
                     sessionPeer = peers.get(remoteNodeId);
                     if (sessionPeer == null) {
                         if (peers.size() >= MAX_TRACKED_PEERS) {
-                            logEvent("L2CAP_SRV", "Peer table full; rejecting untracked peer #" + remoteNodeId);
+                            logEvent("L2CAP_SRV", "Peer table full; returning BUSY to Peer #" + remoteNodeId);
+                            dos.writeInt(-2);
+                            dos.flush();
                             transferFailed = true;
                             break;
                         }
@@ -1137,14 +1138,51 @@ public class MeshService extends Service {
                         PeerNode previous = peers.putIfAbsent(remoteNodeId, created);
                         sessionPeer = previous == null ? created : previous;
                     }
-                    if (!sessionPeer.inFlight.compareAndSet(false, true)) {
-                        logEvent("L2CAP_SRV", "Peer #" + remoteNodeId + " already has an active session");
+                    long inboundAt = System.currentTimeMillis();
+                    sessionPeer.lastInboundAttemptMs = inboundAt;
+                    sessionPeer.lastSeenMs = inboundAt;
+
+                    ownsPeerSlot = sessionPeer.inFlight.compareAndSet(false, true);
+                    if (!ownsPeerSlot && MeshPolicy.shouldYieldToInbound(nodeId, remoteNodeId)) {
+                        // The lower-ID peer is the elected initiator. If our higher-ID
+                        // node accidentally dialed at the same time, cancel that socket
+                        // and let the preferred inbound session take ownership.
+                        BluetoothSocket competingOutbound = sessionPeer.outboundSocket;
+                        if (competingOutbound != null) {
+                            logEvent("L2CAP_SRV", "Yielding outbound session to preferred Peer #" + remoteNodeId);
+                            try { competingOutbound.close(); } catch (Exception ignored) {}
+                            long deadline = System.currentTimeMillis() + 3000L;
+                            while (System.currentTimeMillis() < deadline && serviceRunning) {
+                                if (sessionPeer.inFlight.compareAndSet(false, true)) {
+                                    ownsPeerSlot = true;
+                                    break;
+                                }
+                                try { Thread.sleep(20L); } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!ownsPeerSlot) {
+                        logEvent("L2CAP_SRV", "Peer #" + remoteNodeId + " already has an active session; returning BUSY");
+                        dos.writeInt(-2); // Protocol response: peer busy; client must back off, not switch to GATT.
+                        dos.flush();
+                        transferFailed = true;
                         break;
                     }
-                    ownsPeerSlot = true;
+
+                    globalSlot = meshConnectionGate.tryAcquire(1200L, TimeUnit.MILLISECONDS);
+                    if (!globalSlot) {
+                        logEvent("L2CAP_SRV", "Mesh connection limit reached for Peer #" + remoteNodeId + "; returning BUSY");
+                        dos.writeInt(-2);
+                        dos.flush();
+                        transferFailed = true;
+                        break;
+                    }
+
                     sessionPeer.incomingSyncInProgress = true;
-                    sessionPeer.lastSeenMs = System.currentTimeMillis();
-                    sessionPeer.lastAttemptMs = sessionPeer.lastSeenMs;
+                    sessionPeer.lastAttemptMs = inboundAt;
                     sessionPeer.lastResult = "Syncing (Server)";
                     beginMeshSession();
                     activeInboundSyncs.incrementAndGet();
@@ -1345,7 +1383,10 @@ public class MeshService extends Service {
             recordError("L2CAP_SRV", e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage()));
         } finally {
             liveL2capSockets.remove(sock);
-            if (sessionPeer != null) {
+            // Only the handler that successfully claimed this peer may mutate or
+            // release its session state. A rejected duplicate must never clear the
+            // active session's incomingSyncInProgress flag.
+            if (sessionPeer != null && ownsPeerSlot) {
                 sessionPeer.incomingSyncInProgress = false;
                 if (completed && sawSyncCommand) {
                     long now = System.currentTimeMillis();
@@ -1365,7 +1406,7 @@ public class MeshService extends Service {
                     markPeerSyncFailure(sessionPeer, "inbound L2CAP incomplete");
                     logEvent("L2CAP_SRV", "Incomplete sync with Peer #" + remoteNodeId);
                 }
-                if (ownsPeerSlot) sessionPeer.inFlight.set(false);
+                sessionPeer.inFlight.set(false);
             }
             if (meshSessionStarted) {
                 activeInboundSyncs.decrementAndGet();
@@ -1422,6 +1463,9 @@ public class MeshService extends Service {
             }
             boolean fresh = now - peer.lastSeenMs <= PEER_FRESH_MS;
             long changedAt = peer.lastStateChangeMs > 0L ? peer.lastStateChangeMs : peer.firstSeenMs;
+            if (MeshPolicy.shouldYieldToInbound(nodeId, peer.nodeId)
+                    && peer.lastInboundAttemptMs > 0L
+                    && now - peer.lastInboundAttemptMs < 30000L) continue;
             if (!MeshPolicy.shouldInitiate(nodeId, peer.nodeId, now, changedAt,
                     peer.retryAfterMs, peer.inFlight.get() || peer.incomingSyncInProgress, fresh, force)) continue;
             if (!peer.inFlight.compareAndSet(false, true)) continue;
@@ -1442,16 +1486,23 @@ public class MeshService extends Service {
         boolean sessionStarted = false;
         boolean capacityDeferred = false;
         boolean ok = false;
+        boolean useGatt = false;
         String peerId = peer.nodeId;
         try {
-            if (System.currentTimeMillis() - peer.lastSeenMs > PEER_FRESH_MS) {
+            long now = System.currentTimeMillis();
+            if (now - peer.lastSeenMs > PEER_FRESH_MS) {
                 peer.lastResult = "Waiting for fresh beacon";
+                return;
+            }
+            if (MeshPolicy.shouldYieldToInbound(nodeId, peer.nodeId)
+                    && peer.lastInboundAttemptMs > 0L
+                    && now - peer.lastInboundAttemptMs < 30000L) {
+                peer.lastResult = "Waiting for preferred initiator";
+                capacityDeferred = true;
                 return;
             }
             globalSlot = meshConnectionGate.tryAcquire(250, TimeUnit.MILLISECONDS);
             if (!globalSlot) {
-                // Capacity pressure is not a peer failure. Release the in-flight flag
-                // and let the coordinator retry after a short delay without backoff.
                 peer.lastResult = "Queued (mesh busy)";
                 capacityDeferred = true;
                 return;
@@ -1465,11 +1516,32 @@ public class MeshService extends Service {
             int psm = peer.l2capPsm;
             if (target == null || !hasBlePermissions()) return;
             logEvent("SYNC", "Connecting to Peer #" + peerId + " (PSM=" + psm + ")...");
-            if (Build.VERSION.SDK_INT >= 29 && psm > 0) ok = syncPeerViaL2cap(peer, target, psm);
-            if (!ok && !peer.incomingSyncInProgress) {
-                logEvent("SYNC", "Falling back to GATT for Peer #" + peerId);
+
+            if (Build.VERSION.SDK_INT >= 29 && psm > 0) {
+                L2capResult l2capResult = syncPeerViaL2cap(peer, target, psm);
+                if (l2capResult == L2capResult.SUCCESS) {
+                    ok = true;
+                } else if (l2capResult == L2capResult.LEGACY_PEER) {
+                    useGatt = true;
+                } else if (l2capResult == L2capResult.BUSY) {
+                    peer.retryAfterMs = System.currentTimeMillis() + 1800L
+                            + java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, 1201L);
+                    peer.lastResult = "Queued (peer busy)";
+                    capacityDeferred = true;
+                } else if (peer.incomingSyncInProgress || peer.lastInboundAttemptMs >= startedAt) {
+                    peer.lastResult = "Yielding to inbound sync";
+                    capacityDeferred = true;
+                }
+            } else {
+                useGatt = true;
+            }
+
+            if (!ok && useGatt && !peer.incomingSyncInProgress
+                    && peer.lastInboundAttemptMs < startedAt) {
+                logEvent("SYNC", "Using GATT compatibility transport for Peer #" + peerId);
                 ok = syncPeerViaGatt(target);
             }
+
             if (ok) {
                 int newHash = computeStateFingerprint();
                 peer.stateHash = newHash;
@@ -1485,15 +1557,20 @@ public class MeshService extends Service {
                 lastSyncCompletedMs = successAt;
             } else if (peer.lastSuccessMs > startSuccess) {
                 peer.lastResult = "Synced (inbound)";
-            } else {
+            } else if (!capacityDeferred) {
                 syncFailCount.incrementAndGet();
                 String reason = lastError.isEmpty() ? "transport error" : lastError;
                 markPeerSyncFailure(peer, reason);
                 logEvent("SYNC", "Peer #" + peerId + " retry deferred");
             }
         } catch (Exception e) {
-            syncFailCount.incrementAndGet();
-            markPeerSyncFailure(peer, e.getClass().getSimpleName());
+            if (peer.lastInboundAttemptMs < startedAt && !peer.incomingSyncInProgress) {
+                syncFailCount.incrementAndGet();
+                markPeerSyncFailure(peer, e.getClass().getSimpleName());
+            } else {
+                capacityDeferred = true;
+                peer.lastResult = "Yielding to inbound sync";
+            }
             recordError("SYNC", String.valueOf(e.getMessage()));
         } finally {
             peer.inFlight.set(false);
@@ -1504,198 +1581,208 @@ public class MeshService extends Service {
             if (globalSlot) meshConnectionGate.release();
             if (capacityDeferred && serviceRunning) {
                 try {
-                    socketWatchdog.schedule(() -> triggerInstantSync(force), 1200L, TimeUnit.MILLISECONDS);
+                    socketWatchdog.schedule(() -> triggerInstantSync(false), 1400L, TimeUnit.MILLISECONDS);
                 } catch (RejectedExecutionException ignored) {}
             }
         }
-        if (!capacityDeferred) {
-            if (forceSyncPending.get()) triggerInstantSync(true);
-            else if (serviceRunning) triggerInstantSync(false);
-        }
+        if (!capacityDeferred && serviceRunning) triggerInstantSync(false);
     }
 
-    private boolean syncPeerViaL2cap(PeerNode peer, BluetoothDevice dev, int psm) {
-        if (Build.VERSION.SDK_INT < 29 || psm <= 0 || dev == null) return false;
-        try (BluetoothSocket socket = dev.createInsecureL2capChannel(psm);
-             IdleSocketGuard guard = new IdleSocketGuard(socket, 9000L, "L2CAP")) {
-            socket.connect();
-            guard.setTimeout(25000L);
-            DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-            DataInputStream dis = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-            byte[] myBundle = buildMeshHello().getBytes(StandardCharsets.UTF_8);
-            if (myBundle.length <= 0 || myBundle.length > MAX_MESH_BUNDLE_BYTES) return false;
-            JSONObject myRoot = new JSONObject(new String(myBundle, StandardCharsets.UTF_8));
-            dos.writeByte(1);
-            dos.writeUTF(nodeId);
-            dos.writeInt(myBundle.length);
-            dos.write(myBundle);
-            dos.flush();
-            guard.touch();
-
-            int responseLength = dis.readInt();
-            if (responseLength <= 0 || responseLength > MAX_MESH_BUNDLE_BYTES) return false;
-            byte[] response = new byte[responseLength];
-            dis.readFully(response);
-            guard.touch();
-            JSONObject remoteRoot = new JSONObject(new String(response, StandardCharsets.UTF_8));
-            if (remoteRoot.optInt("_protocol", 1) < 2) {
-                // Old peers do not understand delta batches. Let the GATT fallback use the legacy full sync.
-                logEvent("L2CAP", "Peer #" + peer.nodeId + " uses legacy sync; switching to GATT compatibility mode");
-                return false;
-            }
-            Map<String, AssetInfo> remoteManifest = parseAssetManifest(remoteRoot);
-            Map<String, AssetInfo> localManifest = parseAssetManifest(myRoot);
-            if (!mergeMeshBundle(remoteRoot.toString())) return false;
-
-            int remoteBatchCount = dis.readInt();
-            if (remoteBatchCount < 0 || remoteBatchCount > MAX_SYNC_DELTA_BATCHES) return false;
-            long receivedDeltaBytes = 0L;
-            for (int i = 0; i < remoteBatchCount; i++) {
-                int deltaLength = dis.readInt();
-                receivedDeltaBytes += Math.max(0, deltaLength);
-                if (deltaLength <= 0 || deltaLength > MAX_SYNC_DELTA_BATCH_BYTES
-                        || receivedDeltaBytes > MAX_SYNC_DELTA_TOTAL_BYTES) return false;
-                byte[] delta = new byte[deltaLength];
-                dis.readFully(delta);
-                JSONObject deltaRoot = new JSONObject(new String(delta, StandardCharsets.UTF_8));
-                if (!peer.nodeId.equals(MeshPolicy.normalizeNodeId(deltaRoot.optString("_originNodeId", "")))) return false;
-                if (!mergeMeshBundle(deltaRoot.toString())) return false;
-                guard.touch();
-            }
-
-            List<String> pushBatches = buildMeshRecordsForKeys(remoteRoot.optJSONArray("_requestedRecords"));
-            if (pushBatches.size() > MAX_SYNC_DELTA_BATCHES) return false;
-            long pushBytes = 0L;
-            for (String batch : pushBatches) {
-                byte[] delta = batch.getBytes(StandardCharsets.UTF_8);
-                pushBytes += delta.length;
-                if (delta.length > MAX_SYNC_DELTA_BATCH_BYTES || pushBytes > MAX_SYNC_DELTA_TOTAL_BYTES) return false;
-                dos.writeByte(4);
-                dos.writeInt(delta.length);
-                dos.write(delta);
-                guard.touch();
-            }
-            dos.writeByte(5);
-            dos.flush();
-            int serverNeededCount = dis.readInt();
-            if (serverNeededCount < 0 || serverNeededCount > MAX_SYNC_ASSETS) return false;
-            List<String> serverNeededFiles = new ArrayList<>(serverNeededCount);
-            for (int i = 0; i < serverNeededCount; i++) {
-                String path = dis.readUTF();
-                if (!isSafeRelativeAssetPath(path)) return false;
-                serverNeededFiles.add(path);
-            }
-            guard.touch();
-
-            // Pull only files in the remote manifest that are missing or have a different digest.
-            List<String> localNeeded = getMissingAssetPaths(remoteRoot);
-            boolean allTransfersOk = true;
-            for (String relativePath : localNeeded) {
-                String[] parts = relativePath.split("/", 2);
-                if (parts.length != 2) { allTransfersOk = false; continue; }
-                dos.writeByte(2);
-                dos.writeUTF(parts[0]);
-                dos.writeUTF(parts[1]);
+    private L2capResult syncPeerViaL2cap(PeerNode peer, BluetoothDevice dev, int psm) {
+        if (Build.VERSION.SDK_INT < 29 || psm <= 0 || dev == null) return L2capResult.LEGACY_PEER;
+        BluetoothSocket socket = null;
+        long startedAt = System.currentTimeMillis();
+        try {
+            socket = dev.createInsecureL2capChannel(psm);
+            peer.outboundSocket = socket;
+            try (BluetoothSocket managedSocket = socket;
+                 IdleSocketGuard guard = new IdleSocketGuard(managedSocket, 12000L, "L2CAP")) {
+                managedSocket.connect();
+                guard.setTimeout(30000L);
+                DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(managedSocket.getOutputStream()));
+                DataInputStream dis = new DataInputStream(new BufferedInputStream(managedSocket.getInputStream()));
+                byte[] myBundle = buildMeshHello().getBytes(StandardCharsets.UTF_8);
+                if (myBundle.length <= 0 || myBundle.length > MAX_MESH_BUNDLE_BYTES) return L2capResult.RETRY;
+                JSONObject myRoot = new JSONObject(new String(myBundle, StandardCharsets.UTF_8));
+                dos.writeByte(1);
+                dos.writeUTF(nodeId);
+                dos.writeInt(myBundle.length);
+                dos.write(myBundle);
                 dos.flush();
                 guard.touch();
-                long totalLength = dis.readLong();
+
+                int responseLength = dis.readInt();
+                if (responseLength == -2) {
+                    logEvent("L2CAP", "Peer #" + peer.nodeId + " is busy; deferring this attempt");
+                    peer.lastResult = "Queued (peer busy)";
+                    return L2capResult.BUSY;
+                }
+                if (responseLength <= 0 || responseLength > MAX_MESH_BUNDLE_BYTES) return L2capResult.RETRY;
+                byte[] response = new byte[responseLength];
+                dis.readFully(response);
                 guard.touch();
-                if (totalLength <= 0L || totalLength > MAX_HTTP_UPLOAD_BYTES) {
-                    allTransfersOk = false;
-                    continue;
+                JSONObject remoteRoot = new JSONObject(new String(response, StandardCharsets.UTF_8));
+                if (remoteRoot.optInt("_protocol", 1) < 2) {
+                    logEvent("L2CAP", "Peer #" + peer.nodeId + " uses legacy sync; switching to GATT compatibility mode");
+                    return L2capResult.LEGACY_PEER;
                 }
-                AssetInfo expected = remoteManifest.get(relativePath);
-                if (expected != null && expected.length != totalLength) {
-                    allTransfersOk = false;
-                    // Consume the advertised bytes to keep protocol framing aligned.
-                    skipFully(dis, totalLength, guard);
-                    continue;
+                Map<String, AssetInfo> remoteManifest = parseAssetManifest(remoteRoot);
+                Map<String, AssetInfo> localManifest = parseAssetManifest(myRoot);
+                if (!mergeMeshBundle(remoteRoot.toString())) return L2capResult.RETRY;
+
+                int remoteBatchCount = dis.readInt();
+                if (remoteBatchCount < 0 || remoteBatchCount > MAX_SYNC_DELTA_BATCHES) return L2capResult.RETRY;
+                long receivedDeltaBytes = 0L;
+                for (int i = 0; i < remoteBatchCount; i++) {
+                    int deltaLength = dis.readInt();
+                    receivedDeltaBytes += Math.max(0, deltaLength);
+                    if (deltaLength <= 0 || deltaLength > MAX_SYNC_DELTA_BATCH_BYTES
+                            || receivedDeltaBytes > MAX_SYNC_DELTA_TOTAL_BYTES) return L2capResult.RETRY;
+                    byte[] delta = new byte[deltaLength];
+                    dis.readFully(delta);
+                    JSONObject deltaRoot = new JSONObject(new String(delta, StandardCharsets.UTF_8));
+                    if (!peer.nodeId.equals(MeshPolicy.normalizeNodeId(deltaRoot.optString("_originNodeId", "")))) return L2capResult.RETRY;
+                    if (!mergeMeshBundle(deltaRoot.toString())) return L2capResult.RETRY;
+                    guard.touch();
                 }
-                File dir = new File(siteRoot, parts[0]);
-                if (!dir.exists() && !dir.mkdirs()) { allTransfersOk = false; skipFully(dis, totalLength, guard); continue; }
-                File dest = new File(dir, parts[1]);
-                File tmp = new File(dir, parts[1] + ".part." + nodeId + "." + transferSequence.incrementAndGet());
-                ReentrantLock lock = assetLock(relativePath);
-                lock.lock();
-                String videoKey = beginVideoTransfer(parts[0], parts[1], totalLength);
-                boolean saved = false;
-                try {
-                    try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp))) {
-                        byte[] buffer = new byte[65536];
-                        long remaining = totalLength;
-                        long received = 0L;
-                        while (remaining > 0L) {
-                            int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                            if (n < 0) break;
-                            output.write(buffer, 0, n);
-                            remaining -= n;
-                            received += n;
-                            guard.touch();
-                            updateVideoTransfer(videoKey, received);
+
+                List<String> pushBatches = buildMeshRecordsForKeys(remoteRoot.optJSONArray("_requestedRecords"));
+                if (pushBatches.size() > MAX_SYNC_DELTA_BATCHES) return L2capResult.RETRY;
+                long pushBytes = 0L;
+                for (String batch : pushBatches) {
+                    byte[] delta = batch.getBytes(StandardCharsets.UTF_8);
+                    pushBytes += delta.length;
+                    if (delta.length > MAX_SYNC_DELTA_BATCH_BYTES || pushBytes > MAX_SYNC_DELTA_TOTAL_BYTES) return L2capResult.RETRY;
+                    dos.writeByte(4);
+                    dos.writeInt(delta.length);
+                    dos.write(delta);
+                    guard.touch();
+                }
+                dos.writeByte(5);
+                dos.flush();
+                int serverNeededCount = dis.readInt();
+                if (serverNeededCount < 0 || serverNeededCount > MAX_SYNC_ASSETS) return L2capResult.RETRY;
+                List<String> serverNeededFiles = new ArrayList<>(serverNeededCount);
+                for (int i = 0; i < serverNeededCount; i++) {
+                    String path = dis.readUTF();
+                    if (!isSafeRelativeAssetPath(path)) return L2capResult.RETRY;
+                    serverNeededFiles.add(path);
+                }
+                guard.touch();
+
+                List<String> localNeeded = getMissingAssetPaths(remoteRoot);
+                boolean allTransfersOk = true;
+                for (String relativePath : localNeeded) {
+                    String[] parts = relativePath.split("/", 2);
+                    if (parts.length != 2) { allTransfersOk = false; continue; }
+                    dos.writeByte(2);
+                    dos.writeUTF(parts[0]);
+                    dos.writeUTF(parts[1]);
+                    dos.flush();
+                    guard.touch();
+                    long totalLength = dis.readLong();
+                    guard.touch();
+                    if (totalLength <= 0L || totalLength > MAX_HTTP_UPLOAD_BYTES) {
+                        allTransfersOk = false;
+                        continue;
+                    }
+                    AssetInfo expected = remoteManifest.get(relativePath);
+                    if (expected != null && expected.length != totalLength) {
+                        allTransfersOk = false;
+                        skipFully(dis, totalLength, guard);
+                        continue;
+                    }
+                    File dir = new File(siteRoot, parts[0]);
+                    if (!dir.exists() && !dir.mkdirs()) { allTransfersOk = false; skipFully(dis, totalLength, guard); continue; }
+                    File dest = new File(dir, parts[1]);
+                    File tmp = new File(dir, parts[1] + ".part." + nodeId + "." + transferSequence.incrementAndGet());
+                    ReentrantLock lock = assetLock(relativePath);
+                    lock.lock();
+                    String videoKey = beginVideoTransfer(parts[0], parts[1], totalLength);
+                    boolean saved = false;
+                    try {
+                        try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                            byte[] buffer = new byte[65536];
+                            long remaining = totalLength;
+                            long received = 0L;
+                            while (remaining > 0L) {
+                                int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                                if (n < 0) break;
+                                output.write(buffer, 0, n);
+                                remaining -= n;
+                                received += n;
+                                guard.touch();
+                                updateVideoTransfer(videoKey, received);
+                            }
+                            output.flush();
                         }
-                        output.flush();
+                        if (tmp.isFile() && tmp.length() == totalLength
+                                && (expected == null || computeFileCrc32(tmp) == expected.crc32)
+                                && replaceFileAtomically(tmp, dest)) {
+                            saved = true;
+                            fileDigestCache.remove(relativePath);
+                            markStateDirty();
+                            logEvent("L2CAP_CLI", "Received " + relativePath + " (" + totalLength + "B)");
+                        }
+                    } finally {
+                        finishVideoTransfer(videoKey);
+                        if (!saved) tmp.delete();
+                        lock.unlock();
                     }
-                    if (tmp.isFile() && tmp.length() == totalLength
-                            && (expected == null || computeFileCrc32(tmp) == expected.crc32)
-                            && replaceFileAtomically(tmp, dest)) {
-                        saved = true;
-                        fileDigestCache.remove(relativePath);
-                        markStateDirty();
-                        logEvent("L2CAP_CLI", "Received " + relativePath + " (" + totalLength + "B)");
-                    }
-                } finally {
-                    finishVideoTransfer(videoKey);
-                    if (!saved) tmp.delete();
-                    lock.unlock();
+                    if (!saved) allTransfersOk = false;
                 }
-                if (!saved) allTransfersOk = false;
-            }
 
-            // Push the exact assets the remote node requested, without duplicating already-matching files.
-            for (String relativePath : serverNeededFiles) {
-                String[] parts = relativePath.split("/", 2);
-                if (parts.length != 2) { allTransfersOk = false; continue; }
-                File source = new File(new File(siteRoot, parts[0]), parts[1]);
-                if (!source.isFile() || source.length() <= 0L || source.length() > MAX_HTTP_UPLOAD_BYTES) {
-                    allTransfersOk = false;
-                    continue;
-                }
-                AssetInfo advertised = localManifest.get(relativePath);
-                if (advertised != null && (advertised.length != source.length()
-                        || advertised.crc32 != getFileCrc32(source, relativePath))) {
-                    allTransfersOk = false;
-                    continue;
-                }
-                dos.writeByte(3);
-                dos.writeUTF(parts[0]);
-                dos.writeUTF(parts[1]);
-                dos.writeLong(source.length());
-                String videoKey = beginVideoTransfer(parts[0], parts[1], source.length());
-                try (InputStream input = new BufferedInputStream(new FileInputStream(source))) {
-                    byte[] buffer = new byte[65536];
-                    long sent = 0L;
-                    int n;
-                    while ((n = input.read(buffer)) != -1) {
-                        dos.write(buffer, 0, n);
-                        sent += n;
-                        guard.touch();
-                        updateVideoTransfer(videoKey, sent);
+                for (String relativePath : serverNeededFiles) {
+                    String[] parts = relativePath.split("/", 2);
+                    if (parts.length != 2) { allTransfersOk = false; continue; }
+                    File source = new File(new File(siteRoot, parts[0]), parts[1]);
+                    if (!source.isFile() || source.length() <= 0L || source.length() > MAX_HTTP_UPLOAD_BYTES) {
+                        allTransfersOk = false;
+                        continue;
                     }
-                } finally {
-                    finishVideoTransfer(videoKey);
+                    AssetInfo advertised = localManifest.get(relativePath);
+                    if (advertised != null && (advertised.length != source.length()
+                            || advertised.crc32 != getFileCrc32(source, relativePath))) {
+                        allTransfersOk = false;
+                        continue;
+                    }
+                    dos.writeByte(3);
+                    dos.writeUTF(parts[0]);
+                    dos.writeUTF(parts[1]);
+                    dos.writeLong(source.length());
+                    String videoKey = beginVideoTransfer(parts[0], parts[1], source.length());
+                    try (InputStream input = new BufferedInputStream(new FileInputStream(source))) {
+                        byte[] buffer = new byte[65536];
+                        long sent = 0L;
+                        int n;
+                        while ((n = input.read(buffer)) != -1) {
+                            dos.write(buffer, 0, n);
+                            sent += n;
+                            guard.touch();
+                            updateVideoTransfer(videoKey, sent);
+                        }
+                    } finally {
+                        finishVideoTransfer(videoKey);
+                    }
+                    dos.flush();
+                    guard.touch();
+                    if (!dis.readBoolean()) allTransfersOk = false;
                 }
+                dos.writeByte(9);
                 dos.flush();
+                boolean serverConverged = dis.readBoolean();
                 guard.touch();
-                if (!dis.readBoolean()) allTransfersOk = false;
+                return allTransfersOk && serverConverged ? L2capResult.SUCCESS : L2capResult.RETRY;
             }
-            dos.writeByte(9);
-            dos.flush();
-            boolean serverConverged = dis.readBoolean();
-            guard.touch();
-            return allTransfersOk && serverConverged;
         } catch (Exception e) {
+            if (peer.lastInboundAttemptMs >= startedAt || peer.incomingSyncInProgress) {
+                logEvent("L2CAP", "Outbound attempt yielded to inbound Peer #" + peer.nodeId);
+                return L2capResult.BUSY;
+            }
             recordError("L2CAP", e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage()));
-            return false;
+            return L2capResult.RETRY;
+        } finally {
+            if (peer.outboundSocket == socket) peer.outboundSocket = null;
         }
     }
 
@@ -2013,9 +2100,12 @@ public class MeshService extends Service {
                     } else {
                         long elapsed = System.currentTimeMillis() - connectStartedMs;
                         if (status != BluetoothGatt.GATT_SUCCESS) {
-                            recordError("GATT", "Connection ended status=" + status + " (" + explainGattDisconnectStatus(status) + "), state=" + newState + ", after=" + elapsed + "ms");
+                            String detail = "status=" + status + " (" + explainGattDisconnectStatus(status)
+                                    + "), state=" + newState + ", after=" + elapsed + "ms";
+                            if (!future.isDone()) recordError("GATT", "Connection ended " + detail);
+                            else logEvent("GATT", "Link closed after request completion (" + detail + ")");
                         } else {
-                            logEvent("GATT", "Disconnected during setup (state=" + newState + ", after=" + elapsed + "ms)");
+                            logEvent("GATT", "Disconnected (state=" + newState + ", after=" + elapsed + "ms)");
                         }
                         if (!future.isDone()) future.complete(new byte[0]);
                         g.close();

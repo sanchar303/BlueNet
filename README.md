@@ -1,11 +1,16 @@
 # BlueNet
 
+**Version 10.0 — mesh collision and session-ownership stability update**
+
 BlueNet is an offline, nearby-device sharing app for Android. Phones discover BlueNet peers over Bluetooth Low Energy (BLE), then exchange database changes and referenced media over Bluetooth L2CAP CoC where available, with a GATT compatibility fallback.
 
 ## What this version improves
 
 - **Multi-peer admission control:** tracks up to 512 recently-seen peer IDs, schedules at most 2 outbound sync sessions at once, and keeps at most 8 additional outbound jobs waiting. Incoming L2CAP and HTTP/GATT work also runs through bounded executors. Capacity pressure is deferred instead of being recorded as a peer failure.
-- **Peer election and retry:** stable node IDs elect one preferred initiator per pair. The other side is a delayed fallback; connection failures use bounded exponential retry backoff.
+- **Peer election and retry:** stable node IDs elect one preferred initiator per pair. The lower-ID node initiates promptly; the higher-ID node waits 15 seconds before recovery takeover and also pauses after observing an inbound attempt. Manual sync accelerates only the elected initiator and never bypasses failure backoff.
+- **Collision arbitration:** inbound sessions identify their peer before consuming a global slot. If a preferred lower-ID peer arrives while the higher-ID phone is dialing, the higher-ID phone closes its competing outbound L2CAP socket and yields. A duplicate/busy session receives a protocol-level BUSY response instead of timing out and triggering a competing GATT connection.
+- **Session ownership:** only the handler that successfully claimed a peer's in-flight lock can clear its inbound state or release that lock. Rejected duplicate sockets cannot accidentally mark the real session idle.
+- **Transport fallback:** transient L2CAP errors are retried with backoff; they no longer immediately trigger GATT. GATT remains for peers with no L2CAP PSM or an explicitly detected legacy protocol.
 - **Incremental metadata sync (L2CAP protocol v2):** peers exchange compact record manifests, then transfer only records that are missing or newer. Record comparisons are keyed and deterministic; duplicate replays do not create duplicate records. Older BlueNet peers and GATT fallback remain supported through the legacy full-bundle path (the fallback is less bandwidth-efficient).
 - **Conflict handling:** records use deterministic last-writer-wins comparison (`updatedAt`, then content digest). Delete markers are retained as tombstones. Likes and comments are merged by stable per-item IDs, including unlike/comment-delete state.
 - **Asset-aware sync:** peers compare referenced file path, size and CRC32. Only missing or different assets are transferred in bounded batches. The server sends an explicit convergence acknowledgement, so a large inventory that needs multiple rounds cannot be reported as complete early. Files are received to unique temporary files, checked, and atomically replaced so an interrupted transfer does not damage an existing copy.

@@ -29,15 +29,21 @@ public final class MeshPolicyTest {
         check(!MeshPolicy.shouldInitiate(high, low, change + MeshPolicy.SECONDARY_ROLE_DELAY_MS - 1L,
                 change, 0L, false, true, false), "secondary must wait for the primary election window");
         check(MeshPolicy.shouldInitiate(high, low, change + MeshPolicy.SECONDARY_ROLE_DELAY_MS + 1L,
-                change, 0L, false, true, false), "secondary should provide a bounded delayed fallback");
+                change, 0L, false, true, false), "secondary should provide a delayed recovery fallback");
+        check(MeshPolicy.shouldYieldToInbound(high, low), "higher ID must yield to lower-ID inbound initiator");
+        check(!MeshPolicy.shouldYieldToInbound(low, high), "lower ID keeps initiator role");
         check(!MeshPolicy.shouldInitiate(low, high, change + 1000L, change, 0L, true, true, true),
                 "in-flight peers must never be scheduled twice");
         check(!MeshPolicy.shouldInitiate(low, high, change + 1000L, change, 0L, false, false, true),
                 "stale peers must not be dialed");
         check(!MeshPolicy.shouldInitiate(low, high, change + 1000L, change, 5000L, false, true, false),
                 "retry backoff must be respected");
-        check(MeshPolicy.shouldInitiate(low, high, change + 300L, change, 5000L, false, true, true),
-                "manual sync should shorten role delay and override backoff");
+        check(!MeshPolicy.shouldInitiate(low, high, change + 300L, change, 5000L, false, true, true),
+                "manual sync must not erase retry backoff");
+        check(MeshPolicy.shouldInitiate(low, high, change + 300L, change, 0L, false, true, true),
+                "manual sync may accelerate only the elected primary");
+        check(!MeshPolicy.shouldInitiate(high, low, change + 1000L, change, 0L, false, true, true),
+                "manual sync must not promote the secondary into a simultaneous initiator");
 
         check(MeshPolicy.retryDelayMs(1) == 2000L, "first retry delay");
         check(MeshPolicy.retryDelayMs(2) == 4000L, "second retry delay");
