@@ -50,6 +50,16 @@ public class MeshService extends Service {
     private static final int MAX_MESH_BUNDLE_BYTES = 15 * 1024 * 1024;
     private static final int MAX_SYNC_ASSETS = 10000;
     private static final int MAX_SYNC_DELTA_BATCHES = 256;
+    private static final int MAX_VIDEO_FILES_PER_SESSION = 1;
+    private static final int MAX_COMPAT_VIDEO_FILES_PER_SESSION = 3;
+    private static final long MAX_VIDEO_BYTES_PER_SESSION = 300L * 1024L * 1024L;
+    private static final int VIDEO_IO_BUFFER_BYTES = 128 * 1024;
+    // A bounded media quantum lets many nearby peers take turns instead of one large
+    // video monopolizing a Bluetooth connection for its entire duration.
+    private static final int VIDEO_CHUNK_BYTES = 1024 * 1024;
+    private static final long VIDEO_SOCKET_IDLE_TIMEOUT_MS = 120000L;
+    private static final int MAX_ACTIVE_VIDEO_SESSIONS = 2;
+    private static final int MAX_ACTIVE_MESH_SESSIONS = 3;
     private static final int MAX_SYNC_DELTA_BATCH_BYTES = 3 * 1024 * 1024;
     private static final long MAX_SYNC_DELTA_TOTAL_BYTES = 64L * 1024L * 1024L;
     private static final int MAX_TRACKED_PEERS = 512;
@@ -75,6 +85,7 @@ public class MeshService extends Service {
         volatile BluetoothDevice device;
         volatile int stateHash;
         volatile int l2capPsm;
+        volatile int protocolVersion = 1;
         volatile int rssi;
         volatile long lastSeenMs;
         volatile long firstSeenMs;
@@ -87,7 +98,16 @@ public class MeshService extends Service {
         volatile String lastResult = "Discovered";
         volatile boolean incomingSyncInProgress;
         volatile BluetoothSocket outboundSocket;
+        // True only while this peer's outbound L2CAP socket is carrying media.
+        // Metadata sessions are always higher priority and must never be pre-empted by video.
+        volatile boolean outboundVideoSession;
+        volatile List<String> pendingVideoDownloads = Collections.emptyList();
+        volatile List<String> pendingVideoUploads = Collections.emptyList();
+        volatile Map<String, AssetInfo> pendingVideoDownloadInfo = Collections.emptyMap();
+        volatile long videoRetryAfterMs;
+        volatile int videoFailures;
         final AtomicBoolean inFlight = new AtomicBoolean(false);
+        final AtomicBoolean videoInFlight = new AtomicBoolean(false);
     }
 
     private enum L2capResult { SUCCESS, BUSY, LEGACY_PEER, RETRY }
@@ -209,6 +229,14 @@ public class MeshService extends Service {
     private final ThreadPoolExecutor outboundSyncExecutor = new ThreadPoolExecutor(
             MAX_OUTBOUND_SYNCES, MAX_OUTBOUND_SYNCES, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(MAX_OUTBOUND_QUEUE), daemonThreadFactory("BlueNet-Peer-Sync"), new ThreadPoolExecutor.AbortPolicy());
+    // Media has its own bounded, lower-priority lane. Two transfers allow a node
+    // to relay content to more than one neighbour while the global gate reserves
+    // at least one connection slot for latency-sensitive metadata sync.
+    private final ThreadPoolExecutor videoSyncExecutor = new ThreadPoolExecutor(
+            MAX_ACTIVE_VIDEO_SESSIONS, MAX_ACTIVE_VIDEO_SESSIONS, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(24), daemonThreadFactory("BlueNet-Video-Sync"),
+            new ThreadPoolExecutor.AbortPolicy());
+    private final Set<String> queuedVideoPeers = ConcurrentHashMap.newKeySet();
     private final ThreadPoolExecutor inboundL2capExecutor = new ThreadPoolExecutor(
             1, MAX_INBOUND_L2CAP_SYNCES, 30L, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(8), daemonThreadFactory("BlueNet-L2CAP-In"), new ThreadPoolExecutor.AbortPolicy());
@@ -225,7 +253,8 @@ public class MeshService extends Service {
     private final ReentrantLock advLock = new ReentrantLock();
     private final ReentrantLock scanLock = new ReentrantLock();
     private final Semaphore gattClientGate = new Semaphore(1, true);
-    private final Semaphore meshConnectionGate = new Semaphore(2, true);
+    private final Semaphore meshConnectionGate = new Semaphore(MAX_ACTIVE_MESH_SESSIONS, true);
+    private final Semaphore videoConnectionGate = new Semaphore(MAX_ACTIVE_VIDEO_SESSIONS, true);
     private final SecureRandom secureRandom = new SecureRandom();
     private final Object fingerprintLock = new Object();
     private final Object passwordMigrationLock = new Object();
@@ -347,6 +376,69 @@ public class MeshService extends Service {
         String lower = name.toLowerCase(Locale.US);
         return lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mov")
                 || lower.endsWith(".webm") || lower.endsWith(".mkv") || lower.endsWith(".3gp");
+    }
+
+    private static boolean isDeferredVideoAssetPath(String relativePath) {
+        if (relativePath == null || !relativePath.startsWith("media/")) return false;
+        return isVideoAssetName(relativePath.substring("media/".length()));
+    }
+
+    private static List<String> filterVideoPaths(Collection<String> paths, boolean videos) {
+        List<String> out = new ArrayList<>();
+        if (paths == null) return out;
+        for (String path : paths) {
+            if (isSafeRelativePathForFilter(path) && isDeferredVideoAssetPath(path) == videos) out.add(path);
+        }
+        Collections.sort(out);
+        return out;
+    }
+
+    private static boolean isSafeRelativePathForFilter(String path) {
+        if (path == null) return false;
+        String[] parts = path.split("/", 2);
+        return parts.length == 2 && isAllowedAssetFolder(parts[0]) && isSafeAssetName(parts[1]);
+    }
+
+    // A stable part-file name allows the same peer pair to resume a transfer
+    // after a Bluetooth disconnect or Android briefly suspending the service.
+    private File videoPartFile(String relativePath, String remoteNodeId, long length, long crc32) {
+        if (!isSafeRelativeAssetPath(relativePath)) return null;
+        String[] parts = relativePath.split("/", 2);
+        String safePeer = MeshPolicy.normalizeNodeId(remoteNodeId);
+        if (!MeshPolicy.isValidNodeId(safePeer) || length <= 0L || crc32 < 0L) return null;
+        // Partial data is content-addressed rather than peer-addressed. If one source
+        // disconnects, any other nearby peer advertising the same path/size/CRC can
+        // continue from the existing byte offset instead of restarting at byte zero.
+        String contentKey = sha256Hex(relativePath).substring(0, 16);
+        File dir = new File(siteRoot, parts[0]);
+        return new File(dir, parts[1] + ".meshpart." + contentKey + "."
+                + Long.toHexString(length) + "." + Long.toHexString(crc32));
+    }
+
+    private long videoPartOffset(File part, long expectedLength) {
+        if (part == null || !part.isFile()) return 0L;
+        long size = part.length();
+        if (size < 0L || size > expectedLength) {
+            part.delete();
+            return 0L;
+        }
+        return size;
+    }
+
+    private void pruneVideoPartFiles(File dir, String originalName, File keep) {
+        if (dir == null || originalName == null) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        String prefix = originalName + ".meshpart.";
+        String keepPath = keep == null ? "" : keep.getAbsolutePath();
+        long staleBefore = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7);
+        for (File file : files) {
+            if (file != null && file.getName().startsWith(prefix)
+                    && !file.getAbsolutePath().equals(keepPath)
+                    && file.lastModified() > 0L && file.lastModified() < staleBefore) {
+                try { file.delete(); } catch (Exception ignored) {}
+            }
+        }
     }
 
     private void logEvent(String tag, String msg) {
@@ -563,6 +655,8 @@ public class MeshService extends Service {
         liveL2capSockets.clear();
         syncCoordinatorExecutor.shutdownNow();
         outboundSyncExecutor.shutdownNow();
+        videoSyncExecutor.shutdownNow();
+        queuedVideoPeers.clear();
         inboundL2capExecutor.shutdownNow();
         httpWorkerExecutor.shutdownNow();
         gattRequestExecutor.shutdownNow();
@@ -1093,6 +1187,7 @@ public class MeshService extends Service {
         PeerNode sessionPeer = null;
         String remoteNodeId = null;
         boolean sawSyncCommand = false;
+        boolean sawVideoCommand = false;
         boolean completed = false;
         boolean transferFailed = false;
         int pushedDeltaBatches = 0;
@@ -1100,6 +1195,7 @@ public class MeshService extends Service {
         boolean ownsPeerSlot = false;
         boolean meshSessionStarted = false;
         boolean globalSlot = false;
+        boolean videoSlot = false;
         Map<String, AssetInfo> remoteManifest = Collections.emptyMap();
         JSONObject remoteBundleRoot = null;
         int syncProtocol = 1;
@@ -1117,7 +1213,197 @@ public class MeshService extends Service {
                     break;
                 }
 
-                if (command == 1) { // Exchange canonical database + asset manifests.
+                if (command == 8) { // v5 chunked/resumable video lane with fair peer rotation.
+                    handleIncomingVideoSession(dis, dos, guard, true);
+                    break;
+                } else if (command == 7) { // v4 full-file resumable compatibility lane.
+                    handleIncomingVideoSession(dis, dos, guard, false);
+                    break;
+                } else if (command == 6) { // v3 compatibility lane for older BlueNet installs.
+                    remoteNodeId = MeshPolicy.normalizeNodeId(dis.readUTF());
+                    if (!MeshPolicy.isValidNodeId(remoteNodeId) || remoteNodeId.equals(nodeId)) {
+                        dos.writeInt(-2);
+                        dos.flush();
+                        transferFailed = true;
+                        break;
+                    }
+                    sessionPeer = peers.get(remoteNodeId);
+                    if (sessionPeer == null) {
+                        if (peers.size() >= MAX_TRACKED_PEERS) {
+                            dos.writeInt(-2);
+                            dos.flush();
+                            break;
+                        }
+                        PeerNode created = new PeerNode();
+                        created.nodeId = remoteNodeId;
+                        PeerNode previous = peers.putIfAbsent(remoteNodeId, created);
+                        sessionPeer = previous == null ? created : previous;
+                    }
+                    ownsPeerSlot = sessionPeer.inFlight.compareAndSet(false, true);
+                    if (!ownsPeerSlot) {
+                        dos.writeInt(-2);
+                        dos.flush();
+                        break;
+                    }
+                    videoSlot = videoConnectionGate.tryAcquire(1200L, TimeUnit.MILLISECONDS);
+                    if (!videoSlot) {
+                        dos.writeInt(-2);
+                        dos.flush();
+                        break;
+                    }
+                    globalSlot = meshConnectionGate.tryAcquire(1200L, TimeUnit.MILLISECONDS);
+                    if (!globalSlot) {
+                        dos.writeInt(-2);
+                        dos.flush();
+                        break;
+                    }
+                    sessionPeer.incomingSyncInProgress = true;
+                    sessionPeer.lastInboundAttemptMs = System.currentTimeMillis();
+                    sessionPeer.lastResult = "Receiving video";
+                    beginMeshSession();
+                    activeInboundSyncs.incrementAndGet();
+                    meshSessionStarted = true;
+                    sawVideoCommand = true;
+                    guard.setTimeout(VIDEO_SOCKET_IDLE_TIMEOUT_MS);
+                    dos.writeInt(0);
+                    dos.flush();
+
+                    int downloadCount = dis.readInt();
+                    if (downloadCount < 0 || downloadCount > MAX_COMPAT_VIDEO_FILES_PER_SESSION) { transferFailed = true; break; }
+                    List<String> requestedDownloads = new ArrayList<>(downloadCount);
+                    for (int i = 0; i < downloadCount; i++) {
+                        String path = dis.readUTF();
+                        if (!isSafeRelativeAssetPath(path) || !isDeferredVideoAssetPath(path)) { transferFailed = true; break; }
+                        requestedDownloads.add(path);
+                    }
+                    if (transferFailed) break;
+                    int uploadCount = dis.readInt();
+                    if (uploadCount < 0 || uploadCount > MAX_COMPAT_VIDEO_FILES_PER_SESSION) { transferFailed = true; break; }
+                    List<AssetInfo> requestedUploads = new ArrayList<>(uploadCount);
+                    long declaredUploadBytes = 0L;
+                    for (int i = 0; i < uploadCount; i++) {
+                        String folder = dis.readUTF();
+                        String name = safeAssetName(dis.readUTF());
+                        long length = dis.readLong();
+                        long crc = dis.readLong();
+                        String path = folder + "/" + name;
+                        declaredUploadBytes += Math.max(0L, length);
+                        if (!"media".equals(folder) || name == null || !isVideoAssetName(name)
+                                || length <= 0L || length > MAX_HTTP_UPLOAD_BYTES || crc < 0L
+                                || declaredUploadBytes > MAX_VIDEO_BYTES_PER_SESSION) {
+                            transferFailed = true;
+                            break;
+                        }
+                        requestedUploads.add(new AssetInfo(path, length, crc));
+                    }
+                    if (transferFailed) break;
+
+                    boolean mediaOk = true;
+                    for (String path : requestedDownloads) {
+                        String[] parts = path.split("/", 2);
+                        File source = new File(new File(siteRoot, parts[0]), parts[1]);
+                        if (!source.isFile() || source.length() <= 0L || source.length() > MAX_HTTP_UPLOAD_BYTES) {
+                            dos.writeLong(-1L);
+                            dos.flush();
+                            // v3 clients wrote a false ACK for this sentinel; v4 clients
+                            // use command 7 and never send a byte when no payload follows.
+                            if (sessionPeer.protocolVersion < 4) {
+                                try { dis.readBoolean(); guard.touch(); } catch (IOException ignored) {}
+                            }
+                            mediaOk = false;
+                            continue;
+                        }
+                        long length = source.length();
+                        long crc = getFileCrc32(source, path);
+                        if (crc < 0L) {
+                            dos.writeLong(-1L);
+                            dos.flush();
+                            mediaOk = false;
+                            continue;
+                        }
+                        dos.writeLong(length);
+                        dos.writeLong(crc);
+                        dos.flush();
+                        String videoKey = beginVideoTransfer(parts[0], parts[1], length);
+                        try (InputStream input = new BufferedInputStream(new FileInputStream(source), VIDEO_IO_BUFFER_BYTES)) {
+                            byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                            long sent = 0L;
+                            int n;
+                            while ((n = input.read(buffer)) != -1) {
+                                dos.write(buffer, 0, n);
+                                sent += n;
+                                guard.touch();
+                                updateVideoTransfer(videoKey, sent);
+                            }
+                            dos.flush();
+                            if (!dis.readBoolean()) mediaOk = false;
+                        } finally {
+                            finishVideoTransfer(videoKey);
+                        }
+                    }
+
+                    for (AssetInfo upload : requestedUploads) {
+                        String[] parts = upload.path.split("/", 2);
+                        File dir = new File(siteRoot, parts[0]);
+                        if (!dir.exists() && !dir.mkdirs()) {
+                            skipFully(dis, upload.length, guard);
+                            dos.writeBoolean(false);
+                            dos.flush();
+                            mediaOk = false;
+                            continue;
+                        }
+                        File dest = new File(dir, parts[1]);
+                        File tmp = new File(dir, parts[1] + ".video.part." + nodeId + "." + transferSequence.incrementAndGet());
+                        ReentrantLock lock = assetLock(upload.path);
+                        lock.lock();
+                        String videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
+                        boolean saved = false;
+                        try {
+                            try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp), VIDEO_IO_BUFFER_BYTES)) {
+                                byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                                long remaining = upload.length;
+                                long received = 0L;
+                                while (remaining > 0L) {
+                                    int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                                    if (n < 0) break;
+                                    output.write(buffer, 0, n);
+                                    remaining -= n;
+                                    received += n;
+                                    guard.touch();
+                                    updateVideoTransfer(videoKey, received);
+                                }
+                                output.flush();
+                            }
+                            if (tmp.isFile() && tmp.length() == upload.length
+                                    && computeFileCrc32(tmp) == upload.crc32
+                                    && replaceFileAtomically(tmp, dest)) {
+                                saved = true;
+                                fileDigestCache.remove(upload.path);
+                                markStateDirty();
+                                logEvent("VIDEO", "Received " + upload.path + " (" + upload.length + "B)");
+                            }
+                        } finally {
+                            finishVideoTransfer(videoKey);
+                            if (!saved) tmp.delete();
+                            lock.unlock();
+                        }
+                        dos.writeBoolean(saved);
+                        dos.flush();
+                        if (!saved) mediaOk = false;
+                    }
+                    dos.writeBoolean(mediaOk);
+                    dos.flush();
+                    if (mediaOk) {
+                        sessionPeer.lastResult = "Video transfer complete";
+                        updateBeaconAdvertisement(computeStateFingerprint(), false);
+                        triggerInstantSync(false);
+                        logEvent("VIDEO", "Video exchange completed with Peer #" + remoteNodeId);
+                    } else {
+                        sessionPeer.lastResult = "Video transfer incomplete";
+                        transferFailed = true;
+                    }
+                    break;
+                } else if (command == 1) { // Exchange canonical database + asset manifests.
                     if (sawSyncCommand) { transferFailed = true; break; }
                     remoteNodeId = MeshPolicy.normalizeNodeId(dis.readUTF());
                     if (!MeshPolicy.isValidNodeId(remoteNodeId) || remoteNodeId.equals(nodeId)) {
@@ -1201,6 +1487,7 @@ public class MeshService extends Service {
                     remoteBundleRoot = remoteRoot;
                     remoteManifest = parseAssetManifest(remoteRoot);
                     syncProtocol = remoteRoot.optInt("_protocol", 1);
+                    sessionPeer.protocolVersion = syncProtocol;
                     if (syncProtocol >= 2) {
                         // Exchange a compact record manifest and only send records the peer lacks/is behind on.
                         SyncPlan plan = buildMeshSyncPlan(remoteRoot);
@@ -1258,9 +1545,18 @@ public class MeshService extends Service {
                 } else if (command == 5) { // Finish record exchange and tell client which media assets to send.
                     if (!sawSyncCommand || syncProtocol < 2 || remoteBundleRoot == null) { transferFailed = true; break; }
                     List<String> neededFromClient = getMissingAssetPaths(remoteBundleRoot);
-                    int count = Math.min(neededFromClient.size(), MAX_SYNC_ASSETS);
-                    dos.writeInt(count);
-                    for (int i = 0; i < count; i++) dos.writeUTF(neededFromClient.get(i));
+                    if (syncProtocol >= 3) {
+                        List<String> urgent = filterVideoPaths(neededFromClient, false);
+                        List<String> deferredVideos = filterVideoPaths(neededFromClient, true);
+                        dos.writeInt(Math.min(urgent.size(), MAX_SYNC_ASSETS));
+                        for (int i = 0; i < urgent.size() && i < MAX_SYNC_ASSETS; i++) dos.writeUTF(urgent.get(i));
+                        dos.writeInt(Math.min(deferredVideos.size(), MAX_SYNC_ASSETS));
+                        for (int i = 0; i < deferredVideos.size() && i < MAX_SYNC_ASSETS; i++) dos.writeUTF(deferredVideos.get(i));
+                    } else {
+                        int count = Math.min(neededFromClient.size(), MAX_SYNC_ASSETS);
+                        dos.writeInt(count);
+                        for (int i = 0; i < count; i++) dos.writeUTF(neededFromClient.get(i));
+                    }
                     dos.flush();
                     guard.touch();
                 } else if (command == 2) { // Client asks this server for a file.
@@ -1365,6 +1661,9 @@ public class MeshService extends Service {
                     completed = sawSyncCommand && !transferFailed;
                     if (completed && !remoteManifest.isEmpty()) {
                         for (AssetInfo asset : remoteManifest.values()) {
+                            // Protocol v3 acknowledges metadata and urgent media first.
+                            // Full videos run on a separate low-priority L2CAP lane.
+                            if (syncProtocol >= 3 && isDeferredVideoAssetPath(asset.path)) continue;
                             if (!assetMatches(asset)) { completed = false; break; }
                         }
                     }
@@ -1408,12 +1707,355 @@ public class MeshService extends Service {
                 }
                 sessionPeer.inFlight.set(false);
             }
+            if (sawVideoCommand && sessionPeer != null && !transferFailed && serviceRunning) {
+                sessionPeer.lastSeenMs = System.currentTimeMillis();
+            }
             if (meshSessionStarted) {
                 activeInboundSyncs.decrementAndGet();
                 endMeshSession();
             }
             if (globalSlot) meshConnectionGate.release();
+            if (videoSlot) videoConnectionGate.release();
             if (serviceRunning && sawSyncCommand) triggerInstantSync(false);
+        }
+    }
+
+    private void handleIncomingVideoSession(DataInputStream dis, DataOutputStream dos, IdleSocketGuard guard, boolean chunked) {
+        PeerNode peer = null;
+        String remoteId = null;
+        boolean ownsPeerSlot = false;
+        boolean videoSlot = false;
+        boolean globalSlot = false;
+        boolean sessionStarted = false;
+        boolean mediaOk = true;
+        boolean sessionMediaComplete = true;
+        try {
+            remoteId = MeshPolicy.normalizeNodeId(dis.readUTF());
+            if (!MeshPolicy.isValidNodeId(remoteId) || remoteId.equals(nodeId)) {
+                dos.writeInt(-2);
+                dos.flush();
+                return;
+            }
+            peer = peers.get(remoteId);
+            if (peer == null || peer.protocolVersion < (chunked ? 5 : 4)) {
+                dos.writeInt(-2);
+                dos.flush();
+                return;
+            }
+
+            // Resolve a simultaneous outbound/inbound media connection using the same
+            // node-ID election as metadata sync. The higher-ID phone yields to the lower.
+            if (peer.inFlight.get() && peer.outboundVideoSession && remoteId.compareTo(nodeId) < 0) {
+                BluetoothSocket competing = peer.outboundSocket;
+                if (competing != null) {
+                    logEvent("VIDEO_SRV", "Yielding outbound media session to Peer #" + remoteId);
+                    try { competing.close(); } catch (Exception ignored) {}
+                    long deadline = System.currentTimeMillis() + 2500L;
+                    while (System.currentTimeMillis() < deadline && serviceRunning) {
+                        if (peer.inFlight.compareAndSet(false, true)) {
+                            ownsPeerSlot = true;
+                            break;
+                        }
+                        try { Thread.sleep(20L); }
+                        catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!ownsPeerSlot) ownsPeerSlot = peer.inFlight.compareAndSet(false, true);
+            if (!ownsPeerSlot) {
+                dos.writeInt(-2);
+                dos.flush();
+                return;
+            }
+
+            videoSlot = videoConnectionGate.tryAcquire(1200L, TimeUnit.MILLISECONDS);
+            if (!videoSlot) {
+                dos.writeInt(-2);
+                dos.flush();
+                return;
+            }
+            globalSlot = meshConnectionGate.tryAcquire(1200L, TimeUnit.MILLISECONDS);
+            if (!globalSlot) {
+                dos.writeInt(-2);
+                dos.flush();
+                return;
+            }
+
+            peer.incomingSyncInProgress = true;
+            peer.lastInboundAttemptMs = System.currentTimeMillis();
+            peer.lastResult = "Receiving video (resumable)";
+            beginMeshSession();
+            activeInboundSyncs.incrementAndGet();
+            sessionStarted = true;
+            guard.setTimeout(VIDEO_SOCKET_IDLE_TIMEOUT_MS);
+            dos.writeInt(0);
+            dos.flush();
+
+            int maxFiles = chunked ? MAX_VIDEO_FILES_PER_SESSION : MAX_COMPAT_VIDEO_FILES_PER_SESSION;
+            int downloadCount = dis.readInt();
+            if (downloadCount < 0 || downloadCount > maxFiles) throw new IOException("Invalid video download count");
+            Map<String, AssetInfo> downloads = new LinkedHashMap<>();
+            Map<String, Long> downloadOffsets = new HashMap<>();
+            long plannedBytes = 0L;
+            for (int i = 0; i < downloadCount; i++) {
+                String path = dis.readUTF();
+                long length = dis.readLong();
+                long crc = dis.readLong();
+                long offset = dis.readLong();
+                if (!isSafeRelativeAssetPath(path) || !isDeferredVideoAssetPath(path)
+                        || length <= 0L || length > MAX_HTTP_UPLOAD_BYTES || crc < 0L
+                        || offset < 0L || offset > length || downloads.containsKey(path)) {
+                    throw new IOException("Invalid resumable download request");
+                }
+                plannedBytes += length - offset;
+                if (plannedBytes > MAX_VIDEO_BYTES_PER_SESSION) throw new IOException("Video batch exceeds byte limit");
+                downloads.put(path, new AssetInfo(path, length, crc));
+                downloadOffsets.put(path, offset);
+            }
+
+            int uploadCount = dis.readInt();
+            if (uploadCount < 0 || uploadCount > maxFiles) throw new IOException("Invalid video upload count");
+            List<AssetInfo> uploads = new ArrayList<>(uploadCount);
+            Set<String> uploadPaths = new HashSet<>();
+            for (int i = 0; i < uploadCount; i++) {
+                String folder = dis.readUTF();
+                String name = safeAssetName(dis.readUTF());
+                long length = dis.readLong();
+                long crc = dis.readLong();
+                String path = folder + "/" + name;
+                if (!"media".equals(folder) || name == null || !isVideoAssetName(name)
+                        || length <= 0L || length > MAX_HTTP_UPLOAD_BYTES || crc < 0L
+                        || !uploadPaths.add(path)) {
+                    throw new IOException("Invalid resumable upload request");
+                }
+                plannedBytes += length;
+                if (plannedBytes > MAX_VIDEO_BYTES_PER_SESSION) throw new IOException("Video batch exceeds byte limit");
+                uploads.add(new AssetInfo(path, length, crc));
+            }
+
+            // Serve requested video downloads. Header includes the exact resume offset;
+            // bytes before that point never cross the radio again.
+            for (Map.Entry<String, AssetInfo> entry : downloads.entrySet()) {
+                String path = entry.getKey();
+                AssetInfo expected = entry.getValue();
+                long offset = downloadOffsets.get(path);
+                String[] parts = path.split("/", 2);
+                File source = new File(new File(siteRoot, parts[0]), parts[1]);
+                ReentrantLock lock = assetLock(path);
+                lock.lock();
+                String videoKey = null;
+                try {
+                    if (!source.isFile() || source.length() != expected.length
+                            || getFileCrc32(source, path) != expected.crc32 || offset > source.length()) {
+                        dos.writeLong(-1L);
+                        dos.flush();
+                        mediaOk = false;
+                        continue;
+                    }
+                    long remainingForFile = expected.length - offset;
+                    int chunkLength = chunked
+                            ? (int) Math.min((long) VIDEO_CHUNK_BYTES, Math.max(0L, remainingForFile))
+                            : (int) Math.max(0L, remainingForFile);
+                    if (chunked && offset + chunkLength < expected.length) sessionMediaComplete = false;
+                    dos.writeLong(expected.length);
+                    dos.writeLong(expected.crc32);
+                    dos.writeLong(offset);
+                    if (chunked) dos.writeInt(chunkLength);
+                    dos.flush();
+                    videoKey = beginVideoTransfer(parts[0], parts[1], expected.length);
+                    updateVideoTransfer(videoKey, offset);
+                    try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
+                        input.seek(offset);
+                        byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                        long remaining = chunkLength;
+                        long sent = offset;
+                        while (remaining > 0L) {
+                            int n = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                            if (n < 0) throw new EOFException("Video source changed during resume send");
+                            dos.write(buffer, 0, n);
+                            remaining -= n;
+                            sent += n;
+                            guard.touch();
+                            updateVideoTransfer(videoKey, sent);
+                        }
+                    }
+                    dos.flush();
+                    if (!dis.readBoolean()) mediaOk = false;
+                } finally {
+                    finishVideoTransfer(videoKey);
+                    lock.unlock();
+                }
+            }
+
+            // Receive videos requested by the remote peer. v5 accepts one bounded chunk
+            // per session; incomplete but verified bytes stay in the shared partial file.
+            for (AssetInfo upload : uploads) {
+                String[] parts = upload.path.split("/", 2);
+                File dir = new File(siteRoot, parts[0]);
+                if (!dir.exists() && !dir.mkdirs()) {
+                    dos.writeLong(-1L);
+                    dos.flush();
+                    mediaOk = false;
+                    continue;
+                }
+                File dest = new File(dir, parts[1]);
+                File part = videoPartFile(upload.path, remoteId, upload.length, upload.crc32);
+                if (part == null) {
+                    dos.writeLong(-1L);
+                    dos.flush();
+                    mediaOk = false;
+                    continue;
+                }
+                ReentrantLock lock = assetLock(upload.path);
+                lock.lock();
+                String videoKey = null;
+                boolean saved = assetMatches(upload);
+                boolean accepted = saved;
+                long offset = upload.length;
+                try {
+                    if (!saved) {
+                        offset = videoPartOffset(part, upload.length);
+                        if (offset == upload.length) {
+                            if (computeFileCrc32(part) == upload.crc32 && replaceFileAtomically(part, dest)) {
+                                saved = true;
+                                accepted = true;
+                                fileDigestCache.remove(upload.path);
+                                markStateDirty();
+                                pruneVideoPartFiles(dir, parts[1], null);
+                            } else {
+                                part.delete();
+                                offset = 0L;
+                            }
+                        }
+                    }
+
+                    if (chunked) {
+                        int chunkLength = saved ? 0
+                                : (int) Math.min((long) VIDEO_CHUNK_BYTES, Math.max(0L, upload.length - offset));
+                        dos.writeLong(saved ? upload.length : offset);
+                        dos.writeInt(chunkLength);
+                        dos.flush();
+                        if (!saved && chunkLength > 0) {
+                            videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
+                            updateVideoTransfer(videoKey, offset);
+                            long remaining = chunkLength;
+                            long received = offset;
+                            FileOutputStream raw = new FileOutputStream(part, offset > 0L);
+                            try (BufferedOutputStream output = new BufferedOutputStream(raw, VIDEO_IO_BUFFER_BYTES)) {
+                                byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                                while (remaining > 0L) {
+                                    int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                                    if (n < 0) throw new EOFException("Video chunk interrupted; partial retained");
+                                    output.write(buffer, 0, n);
+                                    remaining -= n;
+                                    received += n;
+                                    guard.touch();
+                                    updateVideoTransfer(videoKey, received);
+                                }
+                                output.flush();
+                                raw.getFD().sync();
+                            }
+                            accepted = part.isFile() && part.length() == offset + chunkLength;
+                            if (accepted && part.length() == upload.length) {
+                                if (computeFileCrc32(part) == upload.crc32 && replaceFileAtomically(part, dest)) {
+                                    saved = true;
+                                    fileDigestCache.remove(upload.path);
+                                    markStateDirty();
+                                    pruneVideoPartFiles(dir, parts[1], null);
+                                    logEvent("VIDEO", "Completed " + upload.path + " after chunked resume");
+                                } else {
+                                    part.delete();
+                                    accepted = false;
+                                }
+                            }
+                        }
+                        dos.writeBoolean(accepted);
+                        dos.writeBoolean(saved);
+                        dos.flush();
+                        if (!accepted) mediaOk = false;
+                        if (chunked && accepted && !saved) sessionMediaComplete = false;
+                    } else {
+                        dos.writeLong(saved ? upload.length : offset);
+                        dos.flush();
+                        if (!saved && offset < upload.length) {
+                            videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
+                            updateVideoTransfer(videoKey, offset);
+                            long remaining = upload.length - offset;
+                            long received = offset;
+                            FileOutputStream raw = new FileOutputStream(part, offset > 0L);
+                            try (BufferedOutputStream output = new BufferedOutputStream(raw, VIDEO_IO_BUFFER_BYTES)) {
+                                byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                                while (remaining > 0L) {
+                                    int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                                    if (n < 0) throw new EOFException("Video upload interrupted; partial retained");
+                                    output.write(buffer, 0, n);
+                                    remaining -= n;
+                                    received += n;
+                                    guard.touch();
+                                    updateVideoTransfer(videoKey, received);
+                                }
+                                output.flush();
+                                raw.getFD().sync();
+                            }
+                            if (part.isFile() && part.length() == upload.length
+                                    && computeFileCrc32(part) == upload.crc32
+                                    && replaceFileAtomically(part, dest)) {
+                                saved = true;
+                                fileDigestCache.remove(upload.path);
+                                markStateDirty();
+                                pruneVideoPartFiles(dir, parts[1], null);
+                                logEvent("VIDEO", "Received " + upload.path + " (resumed at " + offset + "B)");
+                            } else if (part.isFile() && part.length() >= upload.length) {
+                                part.delete();
+                            }
+                        }
+                        dos.writeBoolean(saved);
+                        dos.flush();
+                        if (!saved) mediaOk = false;
+                    }
+                } finally {
+                    finishVideoTransfer(videoKey);
+                    lock.unlock();
+                }
+            }
+
+            dos.writeBoolean(mediaOk);
+            dos.flush();
+            if (mediaOk) {
+                peer.lastSeenMs = System.currentTimeMillis();
+                if (sessionMediaComplete) {
+                    peer.lastResult = "Video transfer complete";
+                    updateBeaconAdvertisement(computeStateFingerprint(), false);
+                    triggerInstantSync(false);
+                    logEvent("VIDEO_SRV", "Video exchange completed with Peer #" + remoteId);
+                } else {
+                    peer.lastResult = "Video chunk accepted";
+                    logEvent("VIDEO_SRV", "Accepted a bounded video chunk from Peer #" + remoteId);
+                }
+            } else {
+                peer.lastResult = "Video transfer queued for retry";
+            }
+        } catch (Exception e) {
+            if (remoteId != null) {
+                logEvent("VIDEO_SRV", "Peer #" + remoteId + " transfer interrupted; partial files retained ("
+                        + e.getClass().getSimpleName() + ")");
+            } else {
+                logEvent("VIDEO_SRV", "Rejected malformed video session (" + e.getClass().getSimpleName() + ")");
+            }
+        } finally {
+            if (peer != null && ownsPeerSlot) {
+                peer.incomingSyncInProgress = false;
+                peer.inFlight.set(false);
+            }
+            if (sessionStarted) {
+                activeInboundSyncs.decrementAndGet();
+                endMeshSession();
+            }
+            if (globalSlot) meshConnectionGate.release();
+            if (videoSlot) videoConnectionGate.release();
         }
     }
 
@@ -1433,6 +2075,83 @@ public class MeshService extends Service {
             });
         } catch (RejectedExecutionException busy) {
             syncEvaluationQueued.set(false);
+        }
+    }
+
+    private void queueVideoAssetSync(PeerNode peer) {
+        if (peer == null || peer.nodeId == null || !serviceRunning || !meshRunning) return;
+        if (peer.pendingVideoDownloads.isEmpty() && peer.pendingVideoUploads.isEmpty()) return;
+        if (System.currentTimeMillis() < peer.videoRetryAfterMs) return;
+        if (!queuedVideoPeers.add(peer.nodeId)) return;
+        try {
+            videoSyncExecutor.execute(() -> {
+                boolean peerLock = false;
+                boolean globalSlot = false;
+                boolean videoSlot = false;
+                boolean sessionStarted = false;
+                boolean sent = false;
+                try {
+                    if (!serviceRunning || !meshRunning || !hasBlePermissions()) return;
+                    if (!peer.videoInFlight.compareAndSet(false, true)) return;
+                    peerLock = peer.inFlight.compareAndSet(false, true);
+                    if (!peerLock) return;
+                    BluetoothDevice target = peer.device;
+                    int psm = peer.l2capPsm;
+                    if (target == null || psm <= 0 || Build.VERSION.SDK_INT < 29) return;
+                    if (System.currentTimeMillis() - peer.lastSeenMs > PEER_FRESH_MS) return;
+                    videoSlot = videoConnectionGate.tryAcquire(1500L, TimeUnit.MILLISECONDS);
+                    if (!videoSlot) return;
+                    globalSlot = meshConnectionGate.tryAcquire(2, TimeUnit.SECONDS);
+                    if (!globalSlot) return;
+                    beginMeshSession();
+                    activeOutboundSyncs.incrementAndGet();
+                    sessionStarted = true;
+                    peer.lastResult = "Syncing video in background";
+                    sent = peer.protocolVersion >= 5
+                            ? syncVideoAssetsViaL2cap(peer, target, psm, true)
+                            : (peer.protocolVersion >= 4
+                                ? syncVideoAssetsViaL2cap(peer, target, psm, false)
+                                : syncVideoAssetsViaL2capLegacy(peer, target, psm));
+                    if (sent) {
+                        peer.videoFailures = 0;
+                        peer.videoRetryAfterMs = 0L;
+                        peer.lastResult = (peer.pendingVideoDownloads.isEmpty() && peer.pendingVideoUploads.isEmpty())
+                                ? "Synced" : "Videos queued";
+                    } else {
+                        peer.videoFailures = Math.min(10, peer.videoFailures + 1);
+                        long delay = Math.min(120000L, 5000L << Math.min(4, peer.videoFailures - 1));
+                        peer.videoRetryAfterMs = System.currentTimeMillis() + delay
+                                + ThreadLocalRandom.current().nextLong(0L, 1500L);
+                        peer.lastResult = "Video retry queued";
+                    }
+                } catch (Exception e) {
+                    peer.videoFailures = Math.min(10, peer.videoFailures + 1);
+                    peer.videoRetryAfterMs = System.currentTimeMillis() + Math.min(120000L, 5000L << Math.min(4, peer.videoFailures - 1));
+                    logEvent("VIDEO", "Peer #" + peer.nodeId + " transfer retry: " + e.getClass().getSimpleName());
+                } finally {
+                    if (sessionStarted) {
+                        activeOutboundSyncs.decrementAndGet();
+                        endMeshSession();
+                    }
+                    if (globalSlot) meshConnectionGate.release();
+                    if (videoSlot) videoConnectionGate.release();
+                    if (peerLock) peer.inFlight.set(false);
+                    peer.videoInFlight.set(false);
+                    queuedVideoPeers.remove(peer.nodeId);
+                    if (serviceRunning && meshRunning
+                            && (!peer.pendingVideoDownloads.isEmpty() || !peer.pendingVideoUploads.isEmpty())
+                            && System.currentTimeMillis() - peer.lastSeenMs <= PEER_FRESH_MS) {
+                        long retryDelay = sent ? 200L : Math.max(1500L, peer.videoRetryAfterMs - System.currentTimeMillis());
+                        try { socketWatchdog.schedule(() -> queueVideoAssetSync(peer), retryDelay, TimeUnit.MILLISECONDS); }
+                        catch (RejectedExecutionException ignored) {}
+                    }
+                }
+            });
+        } catch (RejectedExecutionException busy) {
+            queuedVideoPeers.remove(peer.nodeId);
+            peer.videoRetryAfterMs = System.currentTimeMillis() + 5000L;
+            try { socketWatchdog.schedule(() -> triggerInstantSync(false), 5000L, TimeUnit.MILLISECONDS); }
+            catch (RejectedExecutionException ignored) {}
         }
     }
 
@@ -1457,8 +2176,11 @@ public class MeshService extends Service {
         for (PeerNode peer : candidates) {
             if (submitted >= submitBudget) break;
             if (peer == null || peer.device == null || peer.incomingSyncInProgress) continue;
+            if (!peer.pendingVideoDownloads.isEmpty() || !peer.pendingVideoUploads.isEmpty()) {
+                queueVideoAssetSync(peer);
+            }
             if (peer.stateHash == localHash) {
-                peer.lastResult = "Synced";
+                if (peer.pendingVideoDownloads.isEmpty() && peer.pendingVideoUploads.isEmpty()) peer.lastResult = "Synced";
                 continue;
             }
             boolean fresh = now - peer.lastSeenMs <= PEER_FRESH_MS;
@@ -1486,6 +2208,7 @@ public class MeshService extends Service {
         boolean sessionStarted = false;
         boolean capacityDeferred = false;
         boolean ok = false;
+        boolean metadataSyncSucceeded = false;
         boolean useGatt = false;
         String peerId = peer.nodeId;
         try {
@@ -1543,6 +2266,7 @@ public class MeshService extends Service {
             }
 
             if (ok) {
+                metadataSyncSucceeded = true;
                 int newHash = computeStateFingerprint();
                 peer.stateHash = newHash;
                 long successAt = System.currentTimeMillis();
@@ -1579,6 +2303,9 @@ public class MeshService extends Service {
                 endMeshSession();
             }
             if (globalSlot) meshConnectionGate.release();
+            if (metadataSyncSucceeded && (!peer.pendingVideoDownloads.isEmpty() || !peer.pendingVideoUploads.isEmpty())) {
+                queueVideoAssetSync(peer);
+            }
             if (capacityDeferred && serviceRunning) {
                 try {
                     socketWatchdog.schedule(() -> triggerInstantSync(false), 1400L, TimeUnit.MILLISECONDS);
@@ -1594,6 +2321,7 @@ public class MeshService extends Service {
         long startedAt = System.currentTimeMillis();
         try {
             socket = dev.createInsecureL2capChannel(psm);
+            peer.outboundVideoSession = false;
             peer.outboundSocket = socket;
             try (BluetoothSocket managedSocket = socket;
                  IdleSocketGuard guard = new IdleSocketGuard(managedSocket, 12000L, "L2CAP")) {
@@ -1622,6 +2350,7 @@ public class MeshService extends Service {
                 dis.readFully(response);
                 guard.touch();
                 JSONObject remoteRoot = new JSONObject(new String(response, StandardCharsets.UTF_8));
+                peer.protocolVersion = remoteRoot.optInt("_protocol", 1);
                 if (remoteRoot.optInt("_protocol", 1) < 2) {
                     logEvent("L2CAP", "Peer #" + peer.nodeId + " uses legacy sync; switching to GATT compatibility mode");
                     return L2capResult.LEGACY_PEER;
@@ -1668,9 +2397,32 @@ public class MeshService extends Service {
                     if (!isSafeRelativeAssetPath(path)) return L2capResult.RETRY;
                     serverNeededFiles.add(path);
                 }
+                List<String> serverNeededVideos = new ArrayList<>();
+                if (remoteRoot.optInt("_protocol", 1) >= 3) {
+                    int videoCount = dis.readInt();
+                    if (videoCount < 0 || videoCount > MAX_SYNC_ASSETS) return L2capResult.RETRY;
+                    for (int i = 0; i < videoCount; i++) {
+                        String path = dis.readUTF();
+                        if (!isSafeRelativeAssetPath(path) || !isDeferredVideoAssetPath(path)) return L2capResult.RETRY;
+                        serverNeededVideos.add(path);
+                    }
+                }
                 guard.touch();
 
-                List<String> localNeeded = getMissingAssetPaths(remoteRoot);
+                List<String> localNeededAll = getMissingAssetPaths(remoteRoot);
+                List<String> localNeeded = remoteRoot.optInt("_protocol", 1) >= 3
+                        ? filterVideoPaths(localNeededAll, false) : localNeededAll;
+                List<String> localNeededVideos = remoteRoot.optInt("_protocol", 1) >= 3
+                        ? filterVideoPaths(localNeededAll, true) : Collections.emptyList();
+                if (remoteRoot.optInt("_protocol", 1) >= 3) {
+                    peer.pendingVideoDownloads = new ArrayList<>(localNeededVideos);
+                    peer.pendingVideoUploads = new ArrayList<>(serverNeededVideos);
+                    peer.pendingVideoDownloadInfo = new HashMap<>();
+                    for (String path : localNeededVideos) {
+                        AssetInfo info = remoteManifest.get(path);
+                        if (info != null) peer.pendingVideoDownloadInfo.put(path, info);
+                    }
+                }
                 boolean allTransfersOk = true;
                 for (String relativePath : localNeeded) {
                     String[] parts = relativePath.split("/", 2);
@@ -1782,7 +2534,555 @@ public class MeshService extends Service {
             recordError("L2CAP", e.getClass().getSimpleName() + ": " + String.valueOf(e.getMessage()));
             return L2capResult.RETRY;
         } finally {
-            if (peer.outboundSocket == socket) peer.outboundSocket = null;
+            if (peer.outboundSocket == socket) {
+                peer.outboundSocket = null;
+                peer.outboundVideoSession = false;
+            }
+        }
+    }
+
+    private boolean syncVideoAssetsViaL2cap(PeerNode peer, BluetoothDevice dev, int psm, boolean chunked) {
+        List<ReentrantLock> heldAssetLocks = new ArrayList<>();
+        try {
+            return syncVideoAssetsViaL2capLocked(peer, dev, psm, chunked, heldAssetLocks);
+        } finally {
+            for (int i = heldAssetLocks.size() - 1; i >= 0; i--) {
+                try { heldAssetLocks.get(i).unlock(); } catch (IllegalMonitorStateException ignored) {}
+            }
+        }
+    }
+
+    private boolean syncVideoAssetsViaL2capLocked(PeerNode peer, BluetoothDevice dev, int psm, boolean chunked,
+                                                   List<ReentrantLock> heldAssetLocks) {
+        if (peer == null || dev == null || psm <= 0 || Build.VERSION.SDK_INT < 29 || peer.protocolVersion < (chunked ? 5 : 4)) return false;
+        List<String> downloadCandidates = new ArrayList<>(peer.pendingVideoDownloads);
+        List<String> uploadCandidates = new ArrayList<>(peer.pendingVideoUploads);
+        List<String> downloads = new ArrayList<>();
+        List<AssetInfo> uploads = new ArrayList<>();
+        Map<String, File> partByDownload = new HashMap<>();
+        Map<String, Long> offsetByDownload = new HashMap<>();
+        Map<String, AssetInfo> infoByDownload = new HashMap<>();
+        long plannedBytes = 0L;
+
+        for (String path : downloadCandidates) {
+            if (downloads.size() >= MAX_VIDEO_FILES_PER_SESSION) break;
+            AssetInfo expected = peer.pendingVideoDownloadInfo.get(path);
+            if (expected == null || !isDeferredVideoAssetPath(path)) continue;
+            if (expected.length <= 0L || expected.length > MAX_HTTP_UPLOAD_BYTES) {
+                logEvent("VIDEO", "Skipping unsupported video size for " + path);
+                removePendingVideoPath(peer, path, true);
+                continue;
+            }
+            ReentrantLock pathLock = assetLock(path);
+            pathLock.lock();
+            if (assetMatches(expected)) {
+                removePendingVideoPath(peer, path, true);
+                pathLock.unlock();
+                continue;
+            }
+            heldAssetLocks.add(pathLock);
+            String[] parts = path.split("/", 2);
+            File dir = new File(siteRoot, parts[0]);
+            if (!dir.exists() && !dir.mkdirs()) {
+                peer.videoRetryAfterMs = System.currentTimeMillis() + 30000L;
+                continue;
+            }
+            File destination = new File(dir, parts[1]);
+            File partial = videoPartFile(path, peer.nodeId, expected.length, expected.crc32);
+            if (partial == null) continue;
+            long offset = videoPartOffset(partial, expected.length);
+            if (offset == expected.length) {
+                if (computeFileCrc32(partial) == expected.crc32 && replaceFileAtomically(partial, destination)) {
+                    fileDigestCache.remove(path);
+                    markStateDirty();
+                    pruneVideoPartFiles(dir, parts[1], null);
+                    removePendingVideoPath(peer, path, true);
+                    continue;
+                }
+                partial.delete();
+                offset = 0L;
+            }
+            long remaining = expected.length - offset;
+            if (expected.length <= 0L || expected.length > MAX_HTTP_UPLOAD_BYTES
+                    || remaining <= 0L || plannedBytes + remaining > MAX_VIDEO_BYTES_PER_SESSION) continue;
+            downloads.add(path);
+            partByDownload.put(path, partial);
+            offsetByDownload.put(path, offset);
+            infoByDownload.put(path, expected);
+            plannedBytes += remaining;
+        }
+
+        for (String path : uploadCandidates) {
+            if (uploads.size() >= MAX_VIDEO_FILES_PER_SESSION) break;
+            if (!isDeferredVideoAssetPath(path)) continue;
+            ReentrantLock pathLock = assetLock(path);
+            pathLock.lock();
+            String[] parts = path.split("/", 2);
+            File source = parts.length == 2 ? new File(new File(siteRoot, parts[0]), parts[1]) : null;
+            if (source == null || !source.isFile() || source.length() <= 0L) {
+                removePendingVideoPath(peer, path, false);
+                pathLock.unlock();
+                continue;
+            }
+            if (source.length() > MAX_HTTP_UPLOAD_BYTES) {
+                logEvent("VIDEO", "Skipping unsupported video size for " + path);
+                removePendingVideoPath(peer, path, false);
+                pathLock.unlock();
+                continue;
+            }
+            long size = source.length();
+            if (plannedBytes + size > MAX_VIDEO_BYTES_PER_SESSION) { pathLock.unlock(); continue; }
+            heldAssetLocks.add(pathLock);
+            long crc = getFileCrc32(source, path);
+            if (crc < 0L) continue;
+            uploads.add(new AssetInfo(path, size, crc));
+            plannedBytes += size;
+        }
+        if (downloads.isEmpty() && uploads.isEmpty()) {
+            return peer.pendingVideoDownloads.isEmpty() && peer.pendingVideoUploads.isEmpty();
+        }
+
+        BluetoothSocket socket = null;
+        long started = System.currentTimeMillis();
+        try {
+            socket = dev.createInsecureL2capChannel(psm);
+            peer.outboundVideoSession = true;
+            peer.outboundSocket = socket;
+            try (BluetoothSocket managed = socket;
+                 IdleSocketGuard guard = new IdleSocketGuard(managed, VIDEO_SOCKET_IDLE_TIMEOUT_MS, "VIDEO_V4")) {
+                managed.connect();
+                DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(managed.getOutputStream(), VIDEO_IO_BUFFER_BYTES));
+                DataInputStream dis = new DataInputStream(new BufferedInputStream(managed.getInputStream(), VIDEO_IO_BUFFER_BYTES));
+                dos.writeByte(chunked ? 8 : 7);
+                dos.writeUTF(nodeId);
+                dos.flush();
+                int admission = dis.readInt();
+                if (admission == -2) {
+                    logEvent("VIDEO", "Peer #" + peer.nodeId + " is busy; resumable video transfer deferred");
+                    return false;
+                }
+                if (admission != 0) return false;
+
+                dos.writeInt(downloads.size());
+                for (String path : downloads) {
+                    AssetInfo info = infoByDownload.get(path);
+                    dos.writeUTF(path);
+                    dos.writeLong(info.length);
+                    dos.writeLong(info.crc32);
+                    dos.writeLong(offsetByDownload.get(path));
+                }
+                dos.writeInt(uploads.size());
+                for (AssetInfo upload : uploads) {
+                    String[] parts = upload.path.split("/", 2);
+                    dos.writeUTF(parts[0]);
+                    dos.writeUTF(parts[1]);
+                    dos.writeLong(upload.length);
+                    dos.writeLong(upload.crc32);
+                }
+                dos.flush();
+                guard.touch();
+
+                Set<String> completedDownloads = new HashSet<>();
+                Set<String> completedUploads = new HashSet<>();
+                boolean allOk = true;
+                for (String path : downloads) {
+                    long length = dis.readLong();
+                    guard.touch();
+                    if (length <= 0L) {
+                        // -1 means the peer no longer has the version advertised in its manifest.
+                        // No per-file acknowledgement is expected for this header.
+                        allOk = false;
+                        if (length < 0L) removePendingVideoPath(peer, path, true);
+                        continue;
+                    }
+                    if (length > MAX_HTTP_UPLOAD_BYTES) throw new IOException("Remote video exceeds size limit");
+                    long crc = dis.readLong();
+                    long offset = dis.readLong();
+                    int chunkLength = chunked ? dis.readInt() : (int) Math.max(0L, length - offset);
+                    if (chunkLength < 0 || chunkLength > (chunked ? VIDEO_CHUNK_BYTES : MAX_HTTP_UPLOAD_BYTES)
+                            || offset < 0L || offset > length || chunkLength > length - offset) {
+                        throw new IOException("Invalid video chunk header");
+                    }
+                    AssetInfo expected = infoByDownload.get(path);
+                    long requestedOffset = offsetByDownload.get(path);
+                    boolean metadataMatches = expected != null && expected.length == length && expected.crc32 == crc
+                            && requestedOffset == offset;
+                    File partial = partByDownload.get(path);
+                    String[] parts = path.split("/", 2);
+                    File dir = new File(siteRoot, parts[0]);
+                    File destination = new File(dir, parts[1]);
+                    if (!metadataMatches || partial == null) {
+                        if (chunkLength > 0) skipFully(dis, chunkLength, guard);
+                        dos.writeBoolean(false);
+                        dos.flush();
+                        allOk = false;
+                        continue;
+                    }
+
+                    ReentrantLock lock = assetLock(path);
+                    lock.lock();
+                    String videoKey = beginVideoTransfer(parts[0], parts[1], length);
+                    boolean saved = false;
+                    boolean accepted = false;
+                    try {
+                        updateVideoTransfer(videoKey, offset);
+                        long remaining = chunkLength;
+                        long received = offset;
+                        if (remaining > 0L) {
+                            FileOutputStream raw = new FileOutputStream(partial, offset > 0L);
+                            try (BufferedOutputStream output = new BufferedOutputStream(raw, VIDEO_IO_BUFFER_BYTES)) {
+                                byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                                while (remaining > 0L) {
+                                    int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                                    if (n < 0) throw new EOFException("Video download interrupted; partial retained");
+                                    output.write(buffer, 0, n);
+                                    remaining -= n;
+                                    received += n;
+                                    guard.touch();
+                                    updateVideoTransfer(videoKey, received);
+                                }
+                                output.flush();
+                                raw.getFD().sync();
+                            }
+                        }
+
+                        if (partial.isFile() && partial.length() == offset + chunkLength) {
+                            if (partial.length() == length) {
+                                if (computeFileCrc32(partial) == crc && replaceFileAtomically(partial, destination)) {
+                                    saved = true;
+                                    accepted = true;
+                                    fileDigestCache.remove(path);
+                                    markStateDirty();
+                                    pruneVideoPartFiles(dir, parts[1], null);
+                                    completedDownloads.add(path);
+                                    logEvent("VIDEO", "Completed " + path + " after chunked resume");
+                                } else {
+                                    partial.delete();
+                                }
+                            } else {
+                                // The 1 MiB quantum is safely stored. The next fair turn
+                                // will resume from this exact byte offset.
+                                accepted = true;
+                            }
+                        }
+                    } finally {
+                        finishVideoTransfer(videoKey);
+                        lock.unlock();
+                    }
+                    dos.writeBoolean(accepted);
+                    dos.flush();
+                    if (!accepted) allOk = false;
+                }
+
+                for (AssetInfo upload : uploads) {
+                    long offset = dis.readLong();
+                    guard.touch();
+                    if (offset < 0L) {
+                        allOk = false;
+                        continue;
+                    }
+                    if (offset > upload.length) throw new IOException("Invalid remote resume offset");
+                    int chunkLength = chunked ? dis.readInt() : (int) (upload.length - offset);
+                    if (chunkLength < 0 || chunkLength > (chunked ? VIDEO_CHUNK_BYTES : MAX_HTTP_UPLOAD_BYTES)
+                            || chunkLength > upload.length - offset) {
+                        throw new IOException("Invalid remote video upload chunk");
+                    }
+                    String[] parts = upload.path.split("/", 2);
+                    File source = new File(new File(siteRoot, parts[0]), parts[1]);
+                    boolean sourceMatches = source.isFile() && source.length() == upload.length
+                            && getFileCrc32(source, upload.path) == upload.crc32;
+                    String videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
+                    try {
+                        updateVideoTransfer(videoKey, offset);
+                        long remaining = chunkLength;
+                        long sent = offset;
+                        if (sourceMatches) {
+                            try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
+                                input.seek(offset);
+                                byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                                while (remaining > 0L) {
+                                    int n = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                                    if (n < 0) throw new EOFException("Local video changed during upload");
+                                    dos.write(buffer, 0, n);
+                                    remaining -= n;
+                                    sent += n;
+                                    guard.touch();
+                                    updateVideoTransfer(videoKey, sent);
+                                }
+                            }
+                        } else {
+                            byte[] zeroes = new byte[VIDEO_IO_BUFFER_BYTES];
+                            while (remaining > 0L) {
+                                int n = (int) Math.min(zeroes.length, remaining);
+                                dos.write(zeroes, 0, n);
+                                remaining -= n;
+                                sent += n;
+                                guard.touch();
+                                updateVideoTransfer(videoKey, sent);
+                            }
+                        }
+                        dos.flush();
+                        boolean accepted = dis.readBoolean();
+                        boolean serverComplete = chunked ? dis.readBoolean() : accepted;
+                        guard.touch();
+                        if (sourceMatches && accepted && serverComplete) completedUploads.add(upload.path);
+                        else if (!accepted || !sourceMatches) allOk = false;
+                    } finally {
+                        finishVideoTransfer(videoKey);
+                    }
+                }
+
+                boolean remoteOk = dis.readBoolean();
+                guard.touch();
+                allOk = allOk && remoteOk;
+                for (String path : completedDownloads) removePendingVideoPath(peer, path, true);
+                for (String path : completedUploads) removePendingVideoPath(peer, path, false);
+                if (allOk) {
+                    peer.videoFailures = 0;
+                    boolean allPendingDone = peer.pendingVideoDownloads.isEmpty() && peer.pendingVideoUploads.isEmpty();
+                    if (allPendingDone) {
+                        peer.lastResult = "Video sync complete";
+                        updateBeaconAdvertisement(computeStateFingerprint(), false);
+                        logEvent("VIDEO", "Background video sync completed with Peer #" + peer.nodeId);
+                    } else {
+                        peer.lastResult = "Video chunk accepted; more queued";
+                        logEvent("VIDEO", "Accepted a bounded video chunk with Peer #" + peer.nodeId);
+                    }
+                }
+                return allOk;
+            }
+        } catch (Exception e) {
+            if (peer.lastInboundAttemptMs >= started || peer.incomingSyncInProgress) {
+                logEvent("VIDEO", "Peer #" + peer.nodeId + " accepted another session; resumable transfer deferred");
+            } else {
+                logEvent("VIDEO", "Peer #" + peer.nodeId + " transfer interrupted; next attempt resumes partial bytes ("
+                        + e.getClass().getSimpleName() + ")");
+            }
+            return false;
+        } finally {
+            if (peer.outboundSocket == socket) {
+                peer.outboundSocket = null;
+                peer.outboundVideoSession = false;
+            }
+        }
+    }
+
+    private boolean syncVideoAssetsViaL2capLegacy(PeerNode peer, BluetoothDevice dev, int psm) {
+        if (peer == null || dev == null || psm <= 0 || Build.VERSION.SDK_INT < 29) return false;
+        List<String> downloadCandidates = new ArrayList<>(peer.pendingVideoDownloads);
+        List<String> uploadCandidates = new ArrayList<>(peer.pendingVideoUploads);
+        List<String> downloads = new ArrayList<>();
+        List<AssetInfo> uploads = new ArrayList<>();
+        long plannedBytes = 0L;
+
+        for (String path : downloadCandidates) {
+            if (downloads.size() >= MAX_VIDEO_FILES_PER_SESSION) break;
+            AssetInfo expected = peer.pendingVideoDownloadInfo.get(path);
+            if (expected == null || !isDeferredVideoAssetPath(path)) continue;
+            if (assetMatches(expected)) {
+                removePendingVideoPath(peer, path, true);
+                continue;
+            }
+            if (expected.length <= 0L || expected.length > MAX_HTTP_UPLOAD_BYTES
+                    || plannedBytes + expected.length > MAX_VIDEO_BYTES_PER_SESSION) continue;
+            downloads.add(path);
+            plannedBytes += expected.length;
+        }
+        for (String path : uploadCandidates) {
+            if (uploads.size() >= MAX_VIDEO_FILES_PER_SESSION) break;
+            if (!isDeferredVideoAssetPath(path)) continue;
+            String[] parts = path.split("/", 2);
+            File source = parts.length == 2 ? new File(new File(siteRoot, parts[0]), parts[1]) : null;
+            if (source == null || !source.isFile() || source.length() <= 0L || source.length() > MAX_HTTP_UPLOAD_BYTES) {
+                removePendingVideoPath(peer, path, false);
+                continue;
+            }
+            long size = source.length();
+            if (plannedBytes + size > MAX_VIDEO_BYTES_PER_SESSION) continue;
+            long crc = getFileCrc32(source, path);
+            if (crc < 0L) continue;
+            uploads.add(new AssetInfo(path, size, crc));
+            plannedBytes += size;
+        }
+        if (downloads.isEmpty() && uploads.isEmpty()) return true;
+
+        BluetoothSocket socket = null;
+        long started = System.currentTimeMillis();
+        try {
+            socket = dev.createInsecureL2capChannel(psm);
+            peer.outboundVideoSession = true;
+            peer.outboundSocket = socket;
+            try (BluetoothSocket managed = socket;
+                 IdleSocketGuard guard = new IdleSocketGuard(managed, VIDEO_SOCKET_IDLE_TIMEOUT_MS, "VIDEO")) {
+                managed.connect();
+                DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(managed.getOutputStream(), VIDEO_IO_BUFFER_BYTES));
+                DataInputStream dis = new DataInputStream(new BufferedInputStream(managed.getInputStream(), VIDEO_IO_BUFFER_BYTES));
+                dos.writeByte(6);
+                dos.writeUTF(nodeId);
+                dos.flush();
+                int admission = dis.readInt();
+                if (admission == -2) {
+                    logEvent("VIDEO", "Peer #" + peer.nodeId + " is busy; video transfer deferred");
+                    return false;
+                }
+                if (admission != 0) return false;
+                dos.writeInt(downloads.size());
+                for (String path : downloads) dos.writeUTF(path);
+                dos.writeInt(uploads.size());
+                for (AssetInfo upload : uploads) {
+                    String[] parts = upload.path.split("/", 2);
+                    dos.writeUTF(parts[0]);
+                    dos.writeUTF(parts[1]);
+                    dos.writeLong(upload.length);
+                    dos.writeLong(upload.crc32);
+                }
+                dos.flush();
+                guard.touch();
+
+                Set<String> completedDownloads = new HashSet<>();
+                Set<String> completedUploads = new HashSet<>();
+                boolean allOk = true;
+                for (String path : downloads) {
+                    long length = dis.readLong();
+                    guard.touch();
+                    if (length <= 0L || length > MAX_HTTP_UPLOAD_BYTES) {
+                        // The server sends only -1 when a stale manifest points to a missing file.
+                        // It does not wait for a per-file ACK in this case.
+                        allOk = false;
+                        if (length < 0L) removePendingVideoPath(peer, path, true);
+                        continue;
+                    }
+                    long crc = dis.readLong();
+                    AssetInfo expected = peer.pendingVideoDownloadInfo.get(path);
+                    boolean metadataMatches = expected == null || (expected.length == length && expected.crc32 == crc);
+                    String[] parts = path.split("/", 2);
+                    File dir = new File(siteRoot, parts[0]);
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        skipFully(dis, length, guard);
+                        dos.writeBoolean(false);
+                        dos.flush();
+                        allOk = false;
+                        continue;
+                    }
+                    File dest = new File(dir, parts[1]);
+                    File tmp = new File(dir, parts[1] + ".video.part." + nodeId + "." + transferSequence.incrementAndGet());
+                    ReentrantLock lock = assetLock(path);
+                    lock.lock();
+                    String videoKey = beginVideoTransfer(parts[0], parts[1], length);
+                    boolean saved = false;
+                    try {
+                        try (OutputStream output = new BufferedOutputStream(new FileOutputStream(tmp), VIDEO_IO_BUFFER_BYTES)) {
+                            byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                            long remaining = length;
+                            long received = 0L;
+                            while (remaining > 0L) {
+                                int n = dis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                                if (n < 0) break;
+                                if (metadataMatches) output.write(buffer, 0, n);
+                                remaining -= n;
+                                received += n;
+                                guard.touch();
+                                updateVideoTransfer(videoKey, received);
+                            }
+                            output.flush();
+                        }
+                        if (metadataMatches && tmp.isFile() && tmp.length() == length
+                                && computeFileCrc32(tmp) == crc && replaceFileAtomically(tmp, dest)) {
+                            saved = true;
+                            fileDigestCache.remove(path);
+                            markStateDirty();
+                            completedDownloads.add(path);
+                            logEvent("VIDEO", "Received " + path + " (" + length + "B)");
+                        }
+                    } finally {
+                        finishVideoTransfer(videoKey);
+                        if (!saved) tmp.delete();
+                        lock.unlock();
+                    }
+                    dos.writeBoolean(saved);
+                    dos.flush();
+                    if (!saved) allOk = false;
+                }
+
+                for (AssetInfo upload : uploads) {
+                    String[] parts = upload.path.split("/", 2);
+                    File source = new File(new File(siteRoot, parts[0]), parts[1]);
+                    boolean sourceMatches = source.isFile() && source.length() == upload.length
+                            && getFileCrc32(source, upload.path) == upload.crc32;
+                    String videoKey = beginVideoTransfer(parts[0], parts[1], upload.length);
+                    try {
+                        if (sourceMatches) {
+                            try (InputStream input = new BufferedInputStream(new FileInputStream(source), VIDEO_IO_BUFFER_BYTES)) {
+                                byte[] buffer = new byte[VIDEO_IO_BUFFER_BYTES];
+                                long copied = 0L;
+                                int n;
+                                while ((n = input.read(buffer)) != -1) {
+                                    dos.write(buffer, 0, n);
+                                    copied += n;
+                                    guard.touch();
+                                    updateVideoTransfer(videoKey, copied);
+                                }
+                            }
+                        } else {
+                            byte[] zeroes = new byte[VIDEO_IO_BUFFER_BYTES];
+                            long remaining = upload.length;
+                            while (remaining > 0L) {
+                                int n = (int) Math.min(zeroes.length, remaining);
+                                dos.write(zeroes, 0, n);
+                                remaining -= n;
+                                guard.touch();
+                            }
+                        }
+                        dos.flush();
+                        boolean serverSaved = dis.readBoolean();
+                        guard.touch();
+                        sourceMatches = sourceMatches && serverSaved;
+                    } finally {
+                        finishVideoTransfer(videoKey);
+                    }
+                    if (sourceMatches) completedUploads.add(upload.path);
+                    else allOk = false;
+                }
+                boolean remoteOk = dis.readBoolean();
+                guard.touch();
+                allOk = allOk && remoteOk;
+                for (String path : completedDownloads) removePendingVideoPath(peer, path, true);
+                for (String path : completedUploads) removePendingVideoPath(peer, path, false);
+                if (allOk) {
+                    peer.lastResult = "Video sync complete";
+                    updateBeaconAdvertisement(computeStateFingerprint(), false);
+                    logEvent("VIDEO", "Background video sync completed with Peer #" + peer.nodeId);
+                }
+                return allOk;
+            }
+        } catch (Exception e) {
+            if (peer.lastInboundAttemptMs >= started || peer.incomingSyncInProgress) {
+                logEvent("VIDEO", "Peer #" + peer.nodeId + " accepted another session; deferring media");
+            } else {
+                logEvent("VIDEO", "Peer #" + peer.nodeId + " transfer interrupted; partial data retained for resume ("
+                        + e.getClass().getSimpleName() + ")");
+            }
+            return false;
+        } finally {
+            if (peer.outboundSocket == socket) {
+                peer.outboundSocket = null;
+                peer.outboundVideoSession = false;
+            }
+        }
+    }
+
+    private void removePendingVideoPath(PeerNode peer, String path, boolean download) {
+        synchronized (peer) {
+            List<String> current = new ArrayList<>(download ? peer.pendingVideoDownloads : peer.pendingVideoUploads);
+            current.remove(path);
+            if (download) {
+                peer.pendingVideoDownloads = current;
+                Map<String, AssetInfo> infos = new HashMap<>(peer.pendingVideoDownloadInfo);
+                infos.remove(path);
+                peer.pendingVideoDownloadInfo = infos;
+            } else {
+                peer.pendingVideoUploads = current;
+            }
         }
     }
 
@@ -2360,6 +3660,88 @@ public class MeshService extends Service {
         }
     }
 
+    private JSONObject applyPostLike(String postId, String username, boolean liked) {
+        JSONObject result = new JSONObject();
+        String normalizedUser = username == null ? "" : username.trim().toLowerCase(Locale.US);
+        String normalizedPostId = postId == null ? "" : postId.trim();
+        if (normalizedPostId.isEmpty() || normalizedPostId.length() > 160
+                || !normalizedUser.matches("[a-z0-9_]{3,24}")) {
+            try { result.put("ok", false); result.put("error", "Invalid post or account. Refresh BlueGram and try again."); }
+            catch (JSONException ignored) {}
+            return result;
+        }
+
+        boolean updated = false;
+        dbLock.lock();
+        try {
+            JSONArray posts = new JSONArray(readDbRaw("posts"));
+            for (int i = 0; i < posts.length(); i++) {
+                JSONObject stored = posts.optJSONObject(i);
+                if (stored == null || !normalizedPostId.equals(stored.optString("id", ""))
+                        || stored.optBoolean("deleted", false)) continue;
+
+                // Work on independent JSON objects: mergeLikeState builds its result
+                // from both inputs, and mutating a source object while merging made
+                // this endpoint needlessly fragile when a post had old like data.
+                JSONObject current = new JSONObject(stored.toString());
+                JSONObject incoming = new JSONObject();
+                JSONArray currentOps = current.optJSONArray("likeOps");
+                long previousVersion = current.optLong("updatedAt", 0L);
+                if (currentOps != null) {
+                    for (int j = 0; j < currentOps.length(); j++) {
+                        JSONObject op = currentOps.optJSONObject(j);
+                        if (op != null && normalizedUser.equals(op.optString("u", ""))) {
+                            previousVersion = Math.max(previousVersion, op.optLong("updatedAt", 0L));
+                        }
+                    }
+                }
+                long operationVersion = Math.max(System.currentTimeMillis(), previousVersion + 1L);
+                JSONObject operation = new JSONObject();
+                operation.put("u", normalizedUser);
+                operation.put("liked", liked);
+                operation.put("updatedAt", operationVersion);
+                incoming.put("likeOps", new JSONArray().put(operation));
+                incoming.put("likes", new JSONArray());
+
+                JSONObject merged = new JSONObject(current.toString());
+                mergeLikeState(current, incoming, merged);
+                merged.put("updatedAt", Math.max(operationVersion, current.optLong("updatedAt", 0L) + 1L));
+                posts.put(i, normalizeRecord(merged));
+                String committed = posts.toString();
+                if (!writeDbRaw("posts", committed)) {
+                    result.put("ok", false);
+                    result.put("error", "BlueGram couldn't save this like on the device. Please retry.");
+                    return result;
+                }
+
+                JSONArray savedLikes = posts.optJSONObject(i).optJSONArray("likes");
+                if (savedLikes == null) savedLikes = new JSONArray();
+                result.put("ok", true);
+                result.put("liked", liked);
+                result.put("likes", savedLikes);
+                result.put("likeCount", savedLikes.length());
+                result.put("postId", normalizedPostId);
+                updated = true;
+                break;
+            }
+            if (!updated) {
+                result.put("ok", false);
+                result.put("error", "This post is no longer available on this device. Refresh BlueGram and try again.");
+            }
+        } catch (Exception e) {
+            try { result.put("ok", false); result.put("error", "BlueGram couldn't update the like. Please retry."); }
+            catch (JSONException ignored) {}
+            logEvent("LIKE", "Like update failed (" + e.getClass().getSimpleName() + ")");
+        } finally {
+            dbLock.unlock();
+        }
+        if (updated) {
+            updateBeaconAdvertisement(computeStateFingerprint(), false);
+            triggerInstantSync(false);
+        }
+        return result;
+    }
+
     private void mergeCommentState(JSONObject a, JSONObject b, JSONObject target) throws JSONException {
         Map<String, JSONObject> merged = new TreeMap<>();
         mergeCommentsFrom(a.optJSONArray("comments"), merged);
@@ -2646,7 +4028,7 @@ public class MeshService extends Service {
         for (String collection : new String[]{"users", "posts", "videos", "files", "tools", "bulletins"}) {
             root.put(collection, new JSONArray());
         }
-        root.put("_protocol", 2);
+        root.put("_protocol", 5);
         root.put("_originNodeId", nodeId);
         root.put("_stateHash", Integer.toHexString(computeStateFingerprint()));
         return root;
@@ -3158,6 +4540,31 @@ public class MeshService extends Service {
                 return;
             }
 
+            if (rel.equals("api/post/like") && "POST".equals(method)) {
+                try {
+                    JSONObject request = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                    String postId = request.optString("postId", "").trim();
+                    String username = request.optString("username", "").trim().toLowerCase(Locale.US);
+                    Object likedValue = request.opt("liked");
+                    if (!(likedValue instanceof Boolean)) {
+                        sendJson(out, "{\"ok\":false,\"error\":\"Missing like state. Please retry.\"}");
+                        return;
+                    }
+                    JSONObject likeResult = applyPostLike(postId, username, ((Boolean) likedValue).booleanValue());
+                    if (!likeResult.optBoolean("ok", false)) {
+                        logEvent("LIKE", "Rejected like update for post " + postId + ": "
+                                + likeResult.optString("error", "unknown failure"));
+                    } else {
+                        logEvent("LIKE", "Saved like state for post " + postId
+                                + " (" + likeResult.optInt("likeCount", 0) + " likes)");
+                    }
+                    sendJson(out, likeResult.toString());
+                } catch (JSONException e) {
+                    sendJson(out, "{\"ok\":false,\"error\":\"Invalid like request.\"}");
+                }
+                return;
+            }
+
             if (rel.equals("api/status")) {
                 BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
                 BluetoothAdapter ad = (bm != null) ? bm.getAdapter() : null;
@@ -3181,6 +4588,13 @@ public class MeshService extends Service {
                 }
                 st.put("videoSyncActive", !activeVideoTransfers.isEmpty());
                 st.put("videoSyncCount", activeVideoTransfers.size());
+                st.put("videoQueueDepth", Math.max(0, queuedVideoPeers.size() - videoSyncExecutor.getActiveCount()) + videoSyncExecutor.getQueue().size());
+                int pendingVideoAssets = 0;
+                for (PeerNode pendingPeer : peers.values()) {
+                    pendingVideoAssets += pendingPeer.pendingVideoDownloads.size() + pendingPeer.pendingVideoUploads.size();
+                }
+                st.put("videoPendingAssets", pendingVideoAssets);
+                st.put("videoSessionsActive", videoSyncExecutor.getActiveCount());
                 st.put("videoBytesDone", videoDone);
                 st.put("videoBytesTotal", videoTotal);
                 st.put("psm", myL2capPsm);
@@ -3213,6 +4627,13 @@ public class MeshService extends Service {
                 dbg.put("activeOutbound", activeOutboundSyncs.get());
                 dbg.put("activeInbound", activeInboundSyncs.get());
                 dbg.put("syncQueueDepth", outboundSyncExecutor.getQueue().size());
+                dbg.put("videoQueueDepth", Math.max(0, queuedVideoPeers.size() - videoSyncExecutor.getActiveCount()) + videoSyncExecutor.getQueue().size());
+                int pendingVideoAssets = 0;
+                for (PeerNode pendingPeer : peers.values()) {
+                    pendingVideoAssets += pendingPeer.pendingVideoDownloads.size() + pendingPeer.pendingVideoUploads.size();
+                }
+                dbg.put("videoPendingAssets", pendingVideoAssets);
+                dbg.put("videoSessionsActive", videoSyncExecutor.getActiveCount());
                 dbg.put("trackedPeers", peers.size());
                 dbg.put("lastError", lastError);
 
@@ -3580,7 +5001,7 @@ public class MeshService extends Service {
             "function refreshUsr(){const u=localStorage.getItem('bg_u');const ub=document.getElementById('usrBadge');if(ub)ub.textContent=u?('@'+u):'Sign In';}" +
             "function fixBleIssue(){const s=window._lastSt||{};if(!s.permsOk&&window.BlueBridge){BlueBridge.requestPermissions();}else if(!s.locOk&&window.BlueBridge){BlueBridge.openLocationSettings();}else if(!s.btOn&&window.BlueBridge){BlueBridge.enableBluetooth();}else{fetch('/api/radio/restart',{method:'POST'});toast('Restarting BLE radio...');}}" +
             "function handleSyncTap(){const s=window._lastSt||{};if(!s.permsOk||!s.btOn||!s.locOk){fixBleIssue();return;}fetch('/api/sync',{method:'POST'});toast('Node #'+s.nodeId+' • Peers: '+s.peerCount+(s.psm?' • L2CAP':' • GATT'));}" +
-            "async function pollStatus(){refreshUsr();try{const s=await(await fetch('/api/status')).json();window._lastSt=s;const b=document.getElementById('syncBadge');document.getElementById('syncTxt').textContent=s.videoSyncActive?'Syncing video…':s.status;const hasErr=!!s.err;const busy=!!s.syncing||!!s.videoSyncActive;const col=busy?'#f0883e':((s.permsOk&&s.btOn&&s.locOk&&s.bleActive&&!hasErr)?'#56d364':'#ff7b72');b.style.color=col;b.style.borderColor=col;const dialog=document.getElementById('meshSyncDialog');if(dialog){dialog.style.display=s.videoSyncActive?'flex':'none';const done=Number(s.videoBytesDone||0),total=Number(s.videoBytesTotal||0);const pct=total>0?Math.max(2,Math.min(100,done/total*100)):8;document.getElementById('meshSyncBar').style.width=pct+'%';document.getElementById('meshSyncMeta').textContent=total>0?(Math.round(done/1048576*10)/10)+' / '+(Math.round(total/1048576*10)/10)+' MB':'Transferring video from a nearby device';document.getElementById('meshSyncSub').textContent=(s.videoSyncCount>1?'Receiving or sharing videos':'Updating video from nearby devices')+'…';}const bn=document.getElementById('bleBanner');if(!s.permsOk){bn.style.display='flex';bleMsg.textContent='Nearby Devices permission required for offline BLE mesh.';bleFixBtn.textContent='Grant';}else if(!s.locOk){bn.style.display='flex';bleMsg.textContent='Location toggle must be ON for Android BLE scanning.';bleFixBtn.textContent='Location';}else if(!s.btOn){bn.style.display='flex';bleMsg.textContent='Bluetooth is OFF. Turn it on to sync with nearby phones.';bleFixBtn.textContent='Turn On';}else if(hasErr){bn.style.display='flex';bleMsg.textContent='Mesh Error: '+s.err;bleFixBtn.textContent='Restart';}else{bn.style.display='none';}}catch(e){}}" +
+            "async function pollStatus(){refreshUsr();try{const s=await(await fetch('/api/status')).json();window._lastSt=s;const b=document.getElementById('syncBadge');const videoActive=!!s.videoSyncActive,videoQueued=Number(s.videoQueueDepth||0)>0||Number(s.videoPendingAssets||0)>0;document.getElementById('syncTxt').textContent=videoActive?'Syncing video…':(videoQueued?'Video queued…':s.status);const hasErr=!!s.err;const busy=!!s.syncing||videoActive||videoQueued;const col=busy?'#f0883e':((s.permsOk&&s.btOn&&s.locOk&&s.bleActive&&!hasErr)?'#56d364':'#ff7b72');b.style.color=col;b.style.borderColor=col;const dialog=document.getElementById('meshSyncDialog');if(dialog){dialog.style.display=(videoActive||videoQueued)?'flex':'none';const done=Number(s.videoBytesDone||0),total=Number(s.videoBytesTotal||0);const pct=total>0?Math.max(2,Math.min(100,done/total*100)):6;document.getElementById('meshSyncBar').style.width=pct+'%';document.getElementById('meshSyncMeta').textContent=total>0?(Math.round(done/1048576*10)/10)+' / '+(Math.round(total/1048576*10)/10)+' MB':(videoQueued?(Number(s.videoPendingAssets||0)+' video item(s) waiting for a transfer slot'):'Preparing nearby video transfer');document.getElementById('meshSyncSub').textContent=videoActive?'Sending or receiving video in the background':('Video transfer queued ('+Number(s.videoPendingAssets||s.videoQueueDepth||0)+' item(s) waiting). Posts and likes take priority.');}const bn=document.getElementById('bleBanner');if(!s.permsOk){bn.style.display='flex';bleMsg.textContent='Nearby Devices permission required for offline BLE mesh.';bleFixBtn.textContent='Grant';}else if(!s.locOk){bn.style.display='flex';bleMsg.textContent='Location toggle must be ON for Android BLE scanning.';bleFixBtn.textContent='Location';}else if(!s.btOn){bn.style.display='flex';bleMsg.textContent='Bluetooth is OFF. Turn it on to sync with nearby phones.';bleFixBtn.textContent='Turn On';}else if(hasErr){bn.style.display='flex';bleMsg.textContent='Mesh Error: '+s.err;bleFixBtn.textContent='Restart';}else{bn.style.display='none';}}catch(e){}}" +
             "setInterval(pollStatus,1200);pollStatus();";
 
         // 1. BlueTube (index.html)
@@ -3682,11 +5103,11 @@ public class MeshService extends Service {
             "async function saveProf(){const f=users.find(x=>x.u===cu);if(!f)return;f.displayName=dn.value.trim()||cu;f.badge=bg.value.trim()||'Member';f.bio=bi.value.trim();f.color=cl.value;f.updatedAt=Date.now();await fetch('/_bluedb/users',{method:'POST',body:JSON.stringify(f)});ep.style.display='none';lastSnap='';toast('Profile saved');loadAll();}" +
             "function renderProf(){lc.style.display=cu?'none':'block';pc.style.display=cu?'block':'none';if(!cu)return;const f=users.find(x=>x.u===cu)||{displayName:cu,badge:'Member',bio:'',color:'#3fb950'};pav.style.background=f.color||'#3fb950';pav.textContent=(f.displayName||cu)[0].toUpperCase();ptit.textContent=(f.displayName||cu)+' (@'+cu+')';pbdg.textContent=f.badge||'Member';pbio.textContent=f.bio||'';dn.value=f.displayName||cu;bg.value=f.badge||'';bi.value=f.bio||'';cl.value=f.color||'#3fb950';}" +
             "async function pub(){if(!cu){toast('Sign in first');u.focus();return;}if(!pt.value.trim()&&!pimg.files[0]){toast('Write text or attach a photo');return;}const ts=Date.now();let imageName='';if(pimg.files[0]){const blob=await compressImgBlob(pimg.files[0]);if(blob){imageName='img_'+meshId()+'.jpg';await fetch('/_upload?folder=social&name='+encodeURIComponent(imageName),{method:'POST',body:blob});}}await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify({id:'p_'+meshId(),author:cu,text:pt.value.trim(),imageName:imageName,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),likes:[],comments:[],deleted:false,updatedAt:Date.now()})});pt.value='';pimg.value='';imgLbl.textContent='';lastSnap='';toast('Published');loadAll();}" +
-            "async function likeP(id){if(!cu){toast('Sign in to like');return;}const p=posts.find(x=>x.id===id);if(!p)return;p.likes=p.likes||[];p.likeOps=p.likeOps||[];const i=p.likes.indexOf(cu),liked=i<0,now=Date.now();if(liked)p.likes.push(cu);else p.likes.splice(i,1);const op=p.likeOps.find(x=>x.u===cu);if(op){op.liked=liked;op.updatedAt=now;}else p.likeOps.push({u:cu,liked,updatedAt:now});p.updatedAt=now;await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
+            "const likeBusy=new Set();async function likeP(id,el){if(!cu){toast('Sign in to like');return;}id=String(id||'');if(!id||likeBusy.has(id))return;const post=posts.find(x=>String(x.id||'')===id);if(!post){toast('Post not found. Refresh BlueGram and try again.');return;}const liked=!(Array.isArray(post.likes)&&post.likes.includes(cu));const oldLabel=el?el.textContent:'';likeBusy.add(id);if(el){el.style.pointerEvents='none';el.style.opacity='.55';el.textContent='Saving…';}try{let data=null,lastFailure=null;for(let attempt=0;attempt<2;attempt++){try{const response=await fetch('/api/post/like',{method:'POST',headers:{'Content-Type':'application/json; charset=UTF-8','Accept':'application/json'},cache:'no-store',body:JSON.stringify({postId:id,username:cu,liked:liked})});const raw=await response.text();try{data=JSON.parse(raw);}catch(parseError){throw new Error('BlueGram returned an invalid response. Please refresh and retry.');}if(!response.ok||!data.ok)throw new Error(data.error||('Like request failed ('+response.status+').'));lastFailure=null;break;}catch(e){lastFailure=e;if(attempt===0){await new Promise(resolve=>setTimeout(resolve,300));continue;}}}if(lastFailure)throw lastFailure;const current=posts.find(x=>String(x.id||'')===id);if(current)current.likes=Array.isArray(data.likes)?data.likes:current.likes;lastSnap='';renderFeed();loadAll();}catch(e){const message=e&&e.message?e.message:'Could not update the like. Please retry.';toast(message);fetch('/api/log',{method:'POST',body:'BlueGram like failed for '+id+': '+message}).catch(()=>{});}finally{likeBusy.delete(id);if(el){el.style.pointerEvents='';el.style.opacity='';el.textContent=oldLabel;}}}" +
             "async function cmtP(id){if(!cu){toast('Sign in to comment');return;}const inp=document.getElementById('ci_'+id);if(!inp.value.trim())return;const p=posts.find(x=>x.id===id);p.comments=p.comments||[];p.comments.push({cid:'c_'+meshId(),updatedAt:Date.now(),author:cu,text:inp.value.trim(),time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})});p.updatedAt=Date.now();inp.value='';await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
             "async function delCmt(pid,cid){const p=posts.find(x=>x.id===pid);if(!p||!p.comments)return;const c=p.comments.find(x=>x.cid===cid&&x.author===cu);if(!c)return;c.deleted=true;c.updatedAt=Date.now();p.updatedAt=c.updatedAt;await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';loadAll();}" +
             "async function delP(id){const p=posts.find(x=>x.id===id);if(!p||p.author!==cu)return;p.deleted=true;p.updatedAt=Date.now();if(p.imageName)await fetch('/_delete_file',{method:'POST',body:'social|'+p.imageName});await fetch('/_bluedb/posts',{method:'POST',body:JSON.stringify(p)});lastSnap='';toast('Post deleted');loadAll();}" +
-            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);const imgOk=p.imageName&&imgReadyMap[p.imageName];return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(p.text)}</p>`:''}${p.imageName?(imgOk?`<img class='pimg' src='/social/${encodeURIComponent(p.imageName)}'>`:`<div style='margin-top:10px;padding:12px;border-radius:16px;background:rgba(255,255,255,.04);color:#f0883e;font-size:12px'>Syncing photo from mesh...</div>`):''}<div style='display:flex;gap:8px;margin-top:10px'><div class='pill ${lk?'liked':''}' onclick=\"likeP('${p.id}')\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).filter(c=>!c.deleted).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Write a comment...' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet. Share the first post!</div>';}" +
+            "function renderFeed(){fd.innerHTML=posts.slice().reverse().filter(p=>!p.deleted).map(p=>{const um=users.find(x=>x.u===p.author)||{displayName:p.author,badge:'',color:'#58a6ff'};const lk=(p.likes||[]).includes(cu);const imgOk=p.imageName&&imgReadyMap[p.imageName];return `<div class='card'><div style='display:flex;align-items:center'><div class='av' style='background:${um.color||'#58a6ff'}'>${(um.displayName||p.author)[0].toUpperCase()}</div><div><b>${esc(um.displayName||p.author)}</b> ${um.badge?`<span style='font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#a5d6ff'>${esc(um.badge)}</span>`:''}<div style='color:#8b949e;font-size:12px'>@${esc(p.author)} &bull; ${esc(p.time)}</div></div></div>${p.text?`<p style='margin:10px 0;font-size:15px;line-height:1.48;user-select:text;white-space:pre-wrap'>${esc(p.text)}</p>`:''}${p.imageName?(imgOk?`<img class='pimg' src='/social/${encodeURIComponent(p.imageName)}'>`:`<div style='margin-top:10px;padding:12px;border-radius:16px;background:rgba(255,255,255,.04);color:#f0883e;font-size:12px'>Syncing photo from mesh...</div>`):''}<div style='display:flex;gap:8px;margin-top:10px'><div class='pill ${lk?'liked':''}' data-post=\"${esc(p.id||'')}\" onclick=\"likeP(this.dataset.post,this)\">\u2665 ${(p.likes||[]).length}</div>${p.author===cu?`<div class='pill r' onclick=\"delP('${p.id}')\">Delete</div>`:''}</div>${(p.comments||[]).filter(c=>!c.deleted).map(c=>`<div class='cmt'><span><b>@${esc(c.author)}:</b> ${esc(c.text)}</span>${c.author===cu?`<span style='color:#ff7b72;font-weight:700;padding-left:8px' onclick=\"delCmt('${p.id}','${c.cid}')\">\u2715</span>`:''}</div>`).join('')}<div style='display:flex;gap:6px;margin-top:8px'><input id='ci_${p.id}' style='margin:0' placeholder='Write a comment...' onkeydown=\"if(event.key==='Enter')cmtP('${p.id}')\"><div class='pill' onclick=\"cmtP('${p.id}')\">Send</div></div></div>`;}).join('')||'<div class=\"card\" style=\"color:#8b949e\">No posts yet. Share the first post!</div>';}" +
             "async function loadAll(){try{const uRaw=await(await fetch('/_bluedb/users')).text();const pRaw=await(await fetch('/_bluedb/posts')).text();let changed=(uRaw+pRaw!==lastSnap);lastSnap=uRaw+pRaw;users=JSON.parse(uRaw);posts=JSON.parse(pRaw);for(const p of posts){if(!p.deleted&&p.imageName&&!imgReadyMap[p.imageName]){const r=await(await fetch('/api/ready?folder=social&name='+encodeURIComponent(p.imageName))).json();if(r.ready){imgReadyMap[p.imageName]=true;changed=true;}}}if(changed){renderProf();renderFeed();}}catch(e){}}" +
             "setInterval(loadAll,1200);loadAll();</script></body></html>";
 
@@ -3755,7 +5176,7 @@ public class MeshService extends Service {
             "function copyRep(){if(window.BlueBridge){BlueBridge.copyText(rep);toast('Report copied');}else if(navigator.clipboard){navigator.clipboard.writeText(rep);toast('Report copied');}}" +
             "async function restartRadio(){await fetch('/api/radio/restart',{method:'POST'});toast('Restarting BLE radio...');}" +
             "async function clearLogs(){await fetch('/api/logs/clear',{method:'POST'});toast('Logs cleared');ldD();}" +
-            "async function ldD(){try{const d=await(await fetch('/api/debug')).json();const sum=['Node #'+d.nodeId,d.deviceModel+' (SDK '+d.sdkInt+')','Bluetooth: '+(d.btOn?'ON':'OFF')+' | Perms: '+(d.permsOk?'OK':'MISSING')+' | Location: '+(d.locOk?'OK':'OFF'),'Mesh: '+(d.meshRunning?'running':'stopped')+' | Adv: '+d.advState+' | Scan: '+d.scanState,'PSM: '+d.psm+' | State hash: '+d.stateHash,'Packets: '+d.packetsSeen+' | Beacons: '+d.beaconsSeen,'Sync OK: '+d.syncOkCount+' | Sync fail: '+d.syncFailCount,'DB: '+JSON.stringify(d.dbCounts),'Last error: '+(d.lastError||'none')].join('\\n');dsum.textContent=sum;dpeers.textContent=d.peers.length?d.peers.map(p=>'#'+p.nodeId+' rssi '+p.rssi+' psm '+p.psm+' hash '+p.hash+' seen '+p.ageSec+'s ago - '+p.lastResult).join('\\n'):'No peers yet';dmiss.textContent=d.missingAssets.length?d.missingAssets.join('\\n'):'None';dlogs.textContent=d.logs.join('\\n');rep=sum+'\\n\\nPEERS\\n'+dpeers.textContent+'\\n\\nMISSING\\n'+dmiss.textContent+'\\n\\nLOGS\\n'+dlogs.textContent;}catch(e){dsum.textContent='Debug fetch failed: '+e.message;}}" +
+            "async function ldD(){try{const d=await(await fetch('/api/debug')).json();const sum=['Node #'+d.nodeId,d.deviceModel+' (SDK '+d.sdkInt+')','Bluetooth: '+(d.btOn?'ON':'OFF')+' | Perms: '+(d.permsOk?'OK':'MISSING')+' | Location: '+(d.locOk?'OK':'OFF'),'Mesh: '+(d.meshRunning?'running':'stopped')+' | Adv: '+d.advState+' | Scan: '+d.scanState,'PSM: '+d.psm+' | State hash: '+d.stateHash,'Packets: '+d.packetsSeen+' | Beacons: '+d.beaconsSeen,'Sync OK: '+d.syncOkCount+' | Sync fail: '+d.syncFailCount,'Video: '+Number(d.videoPendingAssets||0)+' pending asset(s) | '+Number(d.videoSessionsActive||0)+' active session(s)','DB: '+JSON.stringify(d.dbCounts),'Last error: '+(d.lastError||'none')].join('\\n');dsum.textContent=sum;dpeers.textContent=d.peers.length?d.peers.map(p=>'#'+p.nodeId+' rssi '+p.rssi+' psm '+p.psm+' hash '+p.hash+' seen '+p.ageSec+'s ago - '+p.lastResult).join('\\n'):'No peers yet';dmiss.textContent=d.missingAssets.length?d.missingAssets.join('\\n'):'None';dlogs.textContent=d.logs.join('\\n');rep=sum+'\\n\\nPEERS\\n'+dpeers.textContent+'\\n\\nMISSING\\n'+dmiss.textContent+'\\n\\nLOGS\\n'+dlogs.textContent;}catch(e){dsum.textContent='Debug fetch failed: '+e.message;}}" +
             "setInterval(ldD,1500);ldD();</script></body></html>";
 
         String[][] pages = {

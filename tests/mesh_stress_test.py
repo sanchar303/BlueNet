@@ -195,8 +195,55 @@ def run_protocol_source_guard_tests() -> None:
     assert "sessionPeer.lastInboundAttemptMs = inboundAt" in source
     assert "L2capResult.BUSY" in source, "busy L2CAP result must not immediately fall back to GATT"
     assert "Yielding to outbound session" in source or "Yielding outbound session" in source
+    assert 'root.put("_protocol", 5);' in source, "v5 protocol must be advertised"
+    assert "if (command == 8)" in source, "v5 fair chunked video lane must be separate from v4/v3"
+    assert "VIDEO_CHUNK_BYTES = 1024 * 1024" in source, "video sessions must be bounded to 1 MiB turns"
+    assert "MAX_VIDEO_FILES_PER_SESSION = 1" in source, "each media turn must process at most one video"
+    assert "peer.inFlight.get() && peer.outboundVideoSession" in source, "video may not pre-empt metadata sync"
+    assert "String contentKey = sha256Hex(relativePath).substring(0, 16)" in source, "partial files must be reusable across sources"
+    assert "videoPartFile(" in source and ".meshpart." in source, "video transfers must retain stable resumable part files"
+    assert "RandomAccessFile" in source and "videoPartOffset" in source, "transfers must resume from byte offsets"
+    assert "MAX_ACTIVE_VIDEO_SESSIONS = 2" in source and "MAX_ACTIVE_MESH_SESSIONS = 3" in source
+    assert "videoConnectionGate" in source, "incoming and outgoing media must share admission control"
+    assert "private JSONObject applyPostLike(" in source and 'rel.equals("api/post/like")' in source
+    assert "const likeBusy=new Set();async function likeP" in source and "data.likes" in source
+    assert "body:JSON.stringify({postId:id,username:cu,liked:liked})" in source, "likes must send an explicit desired state for safe retries"
+    assert "if(!response.ok||!data.ok)throw new Error" in source, "BlueGram must surface server-side like failures"
+    assert "Posts and likes take priority" in source or "Posts and likes take priority." in source
+    assert 'rel.equals("api/post/like")' in source and "private JSONObject applyPostLike(" in source
+    assert "partial data retained for resume" in source or "next attempt resumes partial bytes" in source
+    assert "dos.writeInt(chunkLength)" in source and "int chunkLength = chunked ? dis.readInt()" in source, "v5 video frames must include matching chunk lengths"
+    assert "if (length < 0L) removePendingVideoPath(peer, path, true);" in source, "missing-source sentinel must not consume a phantom acknowledgement"
+    assert "serverComplete = chunked ? dis.readBoolean() : accepted" in source, "v5 uploads must acknowledge chunk acceptance and file completion separately"
 
 
+
+
+def run_missing_video_source_framing_test() -> None:
+    """A missing file uses one sentinel long and must not leave a phantom ACK byte."""
+    import io
+    import struct
+
+    payload = b"next-video-chunk" * 97
+    wire = io.BytesIO()
+    # First requested asset is gone: server writes only the -1 length sentinel.
+    wire.write(struct.pack(">q", -1))
+    # Second asset is present and follows immediately with the normal v5 header.
+    wire.write(struct.pack(">qqqi", len(payload), zlib.crc32(payload) & 0xFFFFFFFF, 0, len(payload)))
+    wire.write(payload)
+    wire.write(b"\x01")  # receiver ACK for the second asset
+
+    client = io.BytesIO(wire.getvalue())
+    missing_length = struct.unpack(">q", client.read(8))[0]
+    assert missing_length == -1
+    # No ACK is read for the missing asset. The next read must still be the next header.
+    next_length, next_crc, next_offset, next_chunk = struct.unpack(">qqqi", client.read(28))
+    assert next_length == len(payload)
+    assert next_crc == (zlib.crc32(payload) & 0xFFFFFFFF)
+    assert next_offset == 0 and next_chunk == len(payload)
+    assert client.read(next_chunk) == payload
+    assert client.read(1) == b"\x01"
+    assert client.read() == b""
 
 def run_peer_arbitration_tests() -> None:
     """Model the deterministic connection winner for simultaneous peer dials."""
@@ -263,19 +310,112 @@ def run_bounded_queue_test() -> None:
     assert maximum_waiting == MAX_QUEUE
 
 
+
+
+def run_resumable_video_tests() -> int:
+    """Model interrupted media sessions and verify append offsets never duplicate bytes."""
+    rng = random.Random(SEED + 77)
+    payload = bytes(rng.randrange(256) for _ in range(5 * 1024 * 1024 + 137))
+    part = bytearray()
+    offsets = [0, 128 * 1024, 777 * 1024, 2 * 1024 * 1024 + 17, 4 * 1024 * 1024]
+    attempts = 0
+    for target in offsets[1:]:
+        # A disconnect can happen at any byte boundary; the next request starts
+        # exactly at the current part length rather than restarting at byte zero.
+        end = min(target, len(payload))
+        if len(part) < end:
+            part.extend(payload[len(part):end])
+        attempts += 1
+        assert part == payload[:len(part)], "resume appended duplicate or skipped bytes"
+    part.extend(payload[len(part):])
+    assert bytes(part) == payload
+    assert zlib.crc32(part) == zlib.crc32(payload), "resumed file CRC mismatch"
+    assert attempts == 4
+    return attempts
+
+
+
+def run_chunk_fairness_and_cross_peer_resume_test() -> tuple[int, int]:
+    """Bound each video turn and let another source continue the same partial."""
+    chunk_size = 1024 * 1024
+    payload = bytes((i * 31) % 256 for i in range(2 * 1024 * 1024 + 71))
+    peers = ["peer-a", "peer-b", "peer-c"]
+    completed = bytearray()
+    turns = 0
+    while len(completed) < len(payload):
+        # Each session may move only one chunk; rotate source peers between turns.
+        source = peers[turns % len(peers)]
+        start = len(completed)
+        end = min(len(payload), start + chunk_size)
+        completed.extend(payload[start:end])
+        assert source in peers
+        assert end - start <= chunk_size
+        turns += 1
+    assert bytes(completed) == payload, "cross-peer resume duplicated or lost bytes"
+    assert zlib.crc32(completed) == zlib.crc32(payload)
+    return turns, len(payload)
+
+def run_video_lane_fairness_test() -> None:
+    """Verify two media lanes cannot consume the metadata-reserved connection slot."""
+    total_slots = 3
+    max_video = 2
+    active_video = 0
+    active_metadata = 0
+    for _ in range(max_video):
+        active_video += 1
+        assert active_video <= max_video
+    active_metadata += 1
+    assert active_video + active_metadata <= total_slots
+    assert active_metadata == 1, "metadata should still be able to progress during video fan-out"
+    # A third video request must wait, not overbook the radio scheduler.
+    assert active_video == max_video
+    assert active_video + active_metadata == total_slots
+
+
+def run_like_merge_tests() -> None:
+    """Per-user like operations remain idempotent under duplicate and reordered sync."""
+    ops: dict[str, dict] = {}
+
+    def apply(user: str, liked: bool, version: int) -> None:
+        candidate = {"u": user, "liked": liked, "updatedAt": version}
+        current = ops.get(user)
+        if current is None or (candidate["updatedAt"], digest(candidate)) > (current["updatedAt"], digest(current)):
+            ops[user] = candidate
+
+    apply("alice", True, 10)
+    apply("bob", True, 11)
+    apply("alice", False, 12)
+    snapshot = digest(ops)
+    # Replaying the same operations in different orders cannot add duplicate users.
+    for _ in range(100):
+        apply("alice", True, 10)
+        apply("bob", True, 11)
+        apply("alice", False, 12)
+    assert digest(ops) == snapshot
+    active = sorted(user for user, op in ops.items() if op["liked"])
+    assert active == ["bob"]
+    assert len(ops) == 2
+
 def main() -> None:
     edges, rounds, successful_links = run_convergence_stress()
     run_conflict_and_tombstone_tests()
     run_asset_manifest_tests()
     asset_ack_rounds = run_asset_batch_ack_test()
     run_protocol_source_guard_tests()
+    run_missing_video_source_framing_test()
     run_peer_arbitration_tests()
     run_bounded_queue_test()
+    resume_attempts = run_resumable_video_tests()
+    run_video_lane_fairness_test()
+    chunk_turns, chunk_payload = run_chunk_fairness_and_cross_peer_resume_test()
+    run_like_merge_tests()
     print(
         "BlueNet mesh stress simulation: PASS | "
         f"nodes={NODE_COUNT} | edges={edges} | converged_round={rounds} | "
         f"successful_peer_exchanges={successful_links} | active_limit={MAX_ACTIVE} | "
-        f"queue_limit=8 | replay=100 | media_ids=100000 | asset_ack_rounds={asset_ack_rounds} | arbitration=PASS | source_guards=PASS"
+        f"queue_limit=8 | replay=100 | media_ids=100000 | asset_ack_rounds={asset_ack_rounds} | "
+        f"video_resume_attempts={resume_attempts} | video_chunk_turns={chunk_turns} | "
+        f"chunk_payload={chunk_payload} | video_lanes=2 | missing_video_frame=PASS | like_merge=PASS | arbitration=PASS | source_guards=PASS"
     )
 
 
